@@ -1,0 +1,4 @@
+/target/
+/assets/scrcpy-bundle.zip
+*.log
+*.tmp
