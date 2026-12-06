@@ -34,6 +34,18 @@ impl AdbDevice {
     }
 }
 
+#[derive(Debug, Clone, PartialEq)]
+pub struct PhoneStats {
+    pub battery_pct: i32,
+    pub charging: bool,
+    pub battery_temp_c: f32,
+    pub cpu_pct: Option<u8>,
+    pub cpu_temp_c: Option<f32>,
+    pub ram_used_gb: f32,
+    pub ram_total_gb: f32,
+    pub ram_pct: u8,
+}
+
 #[derive(Debug, Clone)]
 pub struct AndroidAppItem {
     pub name: String,
@@ -408,6 +420,139 @@ fn extract_ipv4_after_inet(text: &str) -> Option<String> {
         }
     }
     None
+}
+
+impl AdbService {
+    pub fn get_phone_stats(&self, serial: &str) -> Option<PhoneStats> {
+        if serial.is_empty() {
+            return None;
+        }
+        let cmd = "dumpsys battery | grep -E 'level:|status:|temperature:'; echo '---MEM---'; grep -E 'MemTotal:|MemAvailable:' /proc/meminfo; echo '---THERMAL---'; dumpsys thermalservice | grep -E 'mType=0' | head -n 10; echo '---TOP---'; top -bn1 -m 1 2>/dev/null | grep '%cpu' | head -n 1";
+        let (code, stdout, _) = self.run_cmd(&self.adb_path, &["-s", serial, "shell", cmd]);
+        if code != 0 || stdout.trim().is_empty() {
+            return None;
+        }
+
+        let mut battery_pct: i32 = -1;
+        let mut charging = false;
+        let mut battery_temp_c: f32 = 0.0;
+        let mut mem_total_kb: u64 = 0;
+        let mut mem_avail_kb: u64 = 0;
+        let mut cpu_temps_normal: Vec<f32> = Vec::new();
+        let mut cpu_temps_all: Vec<f32> = Vec::new();
+        let mut cpu_pct: Option<u8> = None;
+
+        let mut section = 0u8; // 0=battery, 1=mem, 2=thermal, 3=top
+        for line in stdout.lines() {
+            let l = line.trim();
+            if l == "---MEM---" {
+                section = 1;
+                continue;
+            } else if l == "---THERMAL---" {
+                section = 2;
+                continue;
+            } else if l == "---TOP---" {
+                section = 3;
+                continue;
+            }
+
+            match section {
+                0 => {
+                    if let Some(v) = l.strip_prefix("level:") {
+                        if let Ok(n) = v.trim().parse::<i32>() {
+                            battery_pct = n.clamp(0, 100);
+                        }
+                    } else if let Some(v) = l.strip_prefix("status:") {
+                        if let Ok(s) = v.trim().parse::<i32>() {
+                            // 2 = CHARGING, 5 = FULL
+                            charging = s == 2 || s == 5;
+                        }
+                    } else if let Some(v) = l.strip_prefix("temperature:") {
+                        if let Ok(t) = v.trim().parse::<i32>() {
+                            battery_temp_c = (t as f32) / 10.0;
+                        }
+                    }
+                }
+                1 => {
+                    if let Some(v) = l.strip_prefix("MemTotal:") {
+                        if let Some(num) = v.split_whitespace().next() {
+                            mem_total_kb = num.parse().unwrap_or(0);
+                        }
+                    } else if let Some(v) = l.strip_prefix("MemAvailable:") {
+                        if let Some(num) = v.split_whitespace().next() {
+                            mem_avail_kb = num.parse().unwrap_or(0);
+                        }
+                    }
+                }
+                2 => {
+                    if let Some(pos) = l.find("mValue=") {
+                        let rest = &l[pos + 7..];
+                        let num_str = rest.split(',').next().unwrap_or("").trim();
+                        if let Ok(val) = num_str.parse::<f32>() {
+                            if val > 10.0 && val < 115.0 {
+                                cpu_temps_all.push(val);
+                                // Filter out Snapdragon parked-core ~89.9C sentinel if real active cores exist
+                                if val < 88.5 {
+                                    cpu_temps_normal.push(val);
+                                }
+                            }
+                        }
+                    }
+                }
+                3 => {
+                    // Format: "800%cpu  60%user  20%nice 127%sys 560%idle ..."
+                    let mut total_cpu: Option<f32> = None;
+                    let mut idle_cpu: Option<f32> = None;
+                    for tok in l.split_whitespace() {
+                        if let Some(n) = tok.strip_suffix("%cpu") {
+                            total_cpu = n.parse().ok();
+                        } else if let Some(n) = tok.strip_suffix("%idle") {
+                            idle_cpu = n.parse().ok();
+                        }
+                    }
+                    if let (Some(tot), Some(idle)) = (total_cpu, idle_cpu) {
+                        if tot > 0.0 {
+                            let used = ((tot - idle).max(0.0) / tot * 100.0).round() as u8;
+                            cpu_pct = Some(used.min(100));
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        if battery_pct < 0 {
+            return None;
+        }
+
+        let cpu_temp_c = if !cpu_temps_normal.is_empty() {
+            Some(cpu_temps_normal.iter().sum::<f32>() / cpu_temps_normal.len() as f32)
+        } else if !cpu_temps_all.is_empty() {
+            Some(cpu_temps_all.iter().sum::<f32>() / cpu_temps_all.len() as f32)
+        } else {
+            None
+        };
+
+        let ram_total_gb = (mem_total_kb as f32) / 1_048_576.0;
+        let ram_used_kb = mem_total_kb.saturating_sub(mem_avail_kb);
+        let ram_used_gb = (ram_used_kb as f32) / 1_048_576.0;
+        let ram_pct = if mem_total_kb > 0 {
+            ((ram_used_kb as f32 / mem_total_kb as f32) * 100.0).round().clamp(0.0, 100.0) as u8
+        } else {
+            0
+        };
+
+        Some(PhoneStats {
+            battery_pct,
+            charging,
+            battery_temp_c,
+            cpu_pct,
+            cpu_temp_c,
+            ram_used_gb,
+            ram_total_gb,
+            ram_pct,
+        })
+    }
 }
 
 fn copy_rgba_to_clipboard(width: u32, height: u32, rgba: &[u8]) -> Result<(), ()> {

@@ -1,4 +1,4 @@
-use crate::adb::{AdbService, AndroidAppItem};
+use crate::adb::{AdbService, AndroidAppItem, PhoneStats};
 use crate::audio;
 use crate::config::{AppConfig, AppProfile};
 use crate::icons::IconService;
@@ -11,8 +11,8 @@ use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use windows::Win32::Foundation::HWND;
-use windows::Win32::UI::WindowsAndMessaging::{SetForegroundWindow, HICON};
+use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, SetForegroundWindow, HICON};
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
@@ -54,6 +54,9 @@ pub struct SessionManager {
     pub icons: Arc<IconService>,
     pub app_ico: PathBuf,
     pub sessions: Arc<Mutex<Vec<Arc<SessionState>>>>,
+    pub phone_stats: Arc<Mutex<Option<PhoneStats>>>,
+    pub active_serial: Arc<Mutex<String>>,
+    pub launcher_visible: Arc<AtomicBool>,
     saved_volumes: Arc<Mutex<HashMap<String, (i32, i32)>>>,
     relaunching: Arc<AtomicBool>,
 }
@@ -71,9 +74,78 @@ impl SessionManager {
             icons,
             app_ico,
             sessions: Arc::new(Mutex::new(Vec::new())),
+            phone_stats: Arc::new(Mutex::new(None)),
+            active_serial: Arc::new(Mutex::new(String::new())),
+            launcher_visible: Arc::new(AtomicBool::new(false)),
             saved_volumes: Arc::new(Mutex::new(HashMap::new())),
             relaunching: Arc::new(AtomicBool::new(false)),
         })
+    }
+
+    pub fn set_active_serial(&self, serial: &str) {
+        if let Ok(mut g) = self.active_serial.lock() {
+            *g = serial.to_string();
+        }
+        if serial.is_empty() {
+            if let Ok(mut s) = self.phone_stats.lock() {
+                *s = None;
+            }
+        }
+    }
+
+    pub fn start_stats_poller(self: &Arc<Self>, launcher_hwnd: HWND, notify_msg: u32) {
+        let mgr = Arc::clone(self);
+        let hwnd_raw = launcher_hwnd.0 as usize;
+        std::thread::spawn(move || {
+            let mut ticks_since_poll = 8u32; // poll immediately on first active tick
+            loop {
+                std::thread::sleep(std::time::Duration::from_secs(1));
+                ticks_since_poll = ticks_since_poll.saturating_add(1);
+
+                let visible = mgr.launcher_visible.load(Ordering::SeqCst);
+                let has_sessions = mgr
+                    .sessions
+                    .lock()
+                    .map(|v| v.iter().any(|s| s.alive.load(Ordering::SeqCst)))
+                    .unwrap_or(false);
+
+                if !visible && !has_sessions {
+                    continue;
+                }
+                if ticks_since_poll < 8 {
+                    continue;
+                }
+                ticks_since_poll = 0;
+
+                let serial = mgr
+                    .active_serial
+                    .lock()
+                    .map(|s| s.clone())
+                    .unwrap_or_default();
+                if serial.is_empty() {
+                    continue;
+                }
+
+                let stats = mgr.adb.get_phone_stats(&serial);
+                let changed = {
+                    let mut guard = mgr.phone_stats.lock().unwrap();
+                    let diff = *guard != stats;
+                    *guard = stats;
+                    diff
+                };
+
+                if changed && visible && hwnd_raw != 0 {
+                    unsafe {
+                        let _ = PostMessageW(
+                            HWND(hwnd_raw as *mut _),
+                            notify_msg,
+                            WPARAM(0),
+                            LPARAM(0),
+                        );
+                    }
+                }
+            }
+        });
     }
 
     pub fn launch_mirror_main(self: &Arc<Self>, serial: &str) {

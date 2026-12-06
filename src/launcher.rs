@@ -6,17 +6,18 @@ use crate::session::SessionManager;
 use crate::win32_util::to_wide;
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, CreateFontW, CreatePen,
     CreateRoundRectRgn, CreateSolidBrush, DeleteDC, DeleteObject, DrawTextW, EndPaint, FillRect,
-    InvalidateRect, RoundRect, SelectObject, SetBkColor, SetBkMode, SetTextColor, SetWindowRgn,
-    StretchDIBits, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS,
-    DEFAULT_CHARSET, DEFAULT_PITCH, DIB_RGB_COLORS, DT_CENTER, DT_END_ELLIPSIS, DT_LEFT,
-    DT_SINGLELINE, DT_VCENTER, FF_SWISS, FW_BOLD, FW_NORMAL, FW_SEMIBOLD, HBRUSH, HDC,
-    OUT_DEFAULT_PRECIS, PAINTSTRUCT, PS_SOLID, SRCCOPY, TRANSPARENT,
+    IntersectClipRect, InvalidateRect, RestoreDC, RoundRect, SaveDC, SelectObject, SetBkColor,
+    SetBkMode, SetTextColor, SetWindowRgn, StretchDIBits, BITMAPINFO, BITMAPINFOHEADER, BI_RGB,
+    CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DEFAULT_PITCH, DIB_RGB_COLORS,
+    DT_CENTER, DT_END_ELLIPSIS, DT_LEFT, DT_SINGLELINE, DT_VCENTER, FF_SWISS, FW_BOLD, FW_NORMAL,
+    FW_SEMIBOLD, HBRUSH, HDC, OUT_DEFAULT_PRECIS, PAINTSTRUCT, PS_SOLID, SRCCOPY, TRANSPARENT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
@@ -44,6 +45,7 @@ const WM_TRAY: u32 = WM_USER + 1;
 const WM_REFRESH_DONE: u32 = WM_APP + 10;
 const WM_STATUS_UPDATE: u32 = WM_APP + 11;
 const WM_ICON_LOADED: u32 = WM_APP + 12;
+const WM_STATS_UPDATED: u32 = WM_APP + 13;
 
 const HOTKEY_LAUNCHER: i32 = 9001;
 const ID_SEARCH_EDIT: usize = 2001;
@@ -55,8 +57,25 @@ const MENU_CLOSE_ALL: usize = 3004;
 const MENU_EXIT: usize = 3005;
 
 const WIN_W: i32 = 436;
-const WIN_H: i32 = 576;
-const ROW_H: i32 = 48;
+const WIN_H: i32 = 630;
+const ROW_H: i32 = 50;
+
+const BRAND_PNG: &[u8] = include_bytes!("../assets/brand.png");
+
+// Native Windows 11 Segoe Fluent Icons
+const GLYPH_CLOSE: &str = "\u{E8BB}";
+const GLYPH_WIFI: &str = "\u{E701}";
+const GLYPH_USB: &str = "\u{E88E}";
+const GLYPH_LINK: &str = "\u{E71B}";
+const GLYPH_PHONE: &str = "\u{E8EA}";
+const GLYPH_REFRESH: &str = "\u{E72C}";
+const GLYPH_STAR_FILL: &str = "\u{E735}";
+const GLYPH_STAR_OUT: &str = "\u{E734}";
+const GLYPH_SETTINGS: &str = "\u{E713}";
+const GLYPH_SHORTCUT: &str = "\u{E8A7}";
+const GLYPH_BATTERY: &str = "\u{E83F}";
+const GLYPH_BATTERY_CHG: &str = "\u{E85A}";
+const GLYPH_CPU: &str = "\u{E950}";
 
 const PBT_APMRESUMEAUTOMATIC: usize = 0x0012;
 
@@ -79,6 +98,7 @@ enum TopBtn {
 struct HitTopBtn {
     id: TopBtn,
     rect: RECT,
+    glyph: &'static str,
     label: String,
     accent: bool,
 }
@@ -107,10 +127,12 @@ struct LauncherState {
     scroll_y: i32,
     hover_row: Option<usize>,
     hover_top: Option<usize>,
+    hover_pin: Option<usize>,
     status_text: String,
     top_buttons: Vec<HitTopBtn>,
     pinned_rects: Vec<(usize, RECT)>,
     icon_cache: HashMap<String, CachedBitmap>,
+    brand_bmp: Option<CachedBitmap>,
     pending_refresh: Arc<Mutex<Option<SharedRefresh>>>,
     pending_status: Arc<Mutex<Option<String>>>,
     list_top: i32,
@@ -150,11 +172,12 @@ impl LauncherState {
             id: TopBtn::Close,
             rect: RECT {
                 left: WIN_W - 38,
-                top: 10,
+                top: 12,
                 right: WIN_W - 12,
-                bottom: 34,
+                bottom: 36,
             },
-            label: "✕".into(),
+            glyph: GLYPH_CLOSE,
+            label: String::new(),
             accent: false,
         });
 
@@ -162,22 +185,22 @@ impl LauncherState {
         let has_wifi = self.devices.iter().any(|d| d.is_wifi());
         let active_is_wifi = self.active_device().map(|d| d.is_wifi()).unwrap_or(false);
 
-        let (wifi_label, wifi_accent) = if active_is_wifi && has_usb {
-            ("🔌 Ke USB", false)
+        let (wifi_glyph, wifi_label, wifi_accent) = if active_is_wifi && has_usb {
+            (GLYPH_USB, "Ke USB", false)
         } else if active_is_wifi {
-            ("📶 Wi-Fi Aktif", true)
+            (GLYPH_WIFI, "Wi-Fi Aktif", true)
         } else if has_usb {
-            ("📶 Ke Wi-Fi", true)
+            (GLYPH_WIFI, "Ke Wi-Fi", true)
         } else if has_wifi {
-            ("📶 Wi-Fi", true)
+            (GLYPH_WIFI, "Wi-Fi", true)
         } else {
-            ("📶 Wi-Fi", false)
+            (GLYPH_WIFI, "Wi-Fi", false)
         };
 
         let mut x = 14;
-        let y = 46;
+        let y = 48;
         let h = 28;
-        let mut add = |id: TopBtn, w: i32, label: &str, accent: bool| {
+        let mut add = |id: TopBtn, w: i32, glyph: &'static str, label: &str, accent: bool| {
             self.top_buttons.push(HitTopBtn {
                 id,
                 rect: RECT {
@@ -186,33 +209,28 @@ impl LauncherState {
                     right: x + w,
                     bottom: y + h,
                 },
+                glyph,
                 label: label.to_string(),
                 accent,
             });
             x += w + 6;
         };
 
-        add(TopBtn::WifiToggle, 96, wifi_label, wifi_accent);
-        add(TopBtn::PairWifi, 82, "🔗 Pair", false);
-        add(TopBtn::MirrorMain, 88, "📱 Layar HP", false);
+        add(TopBtn::WifiToggle, 96, wifi_glyph, wifi_label, wifi_accent);
+        add(TopBtn::PairWifi, 72, GLYPH_LINK, "Pair", false);
+        add(TopBtn::MirrorMain, 96, GLYPH_PHONE, "Layar HP", false);
         let q_label = self.config.lock().unwrap().stream_quality.label();
-        add(TopBtn::Quality, 90, q_label, false);
-        add(TopBtn::Refresh, 28, "↻", false);
+        add(TopBtn::Quality, 92, "", q_label, false);
+        add(TopBtn::Refresh, 28, GLYPH_REFRESH, "", false);
 
-        // Pinned chips row (shown when search is empty and there are pinned apps)
+        // Pinned favorite app icon tiles (clean 42x42 logo rail, up to 8 apps!)
         self.pinned_rects.clear();
         if self.search_query.trim().is_empty() && !self.pinned_indices.is_empty() {
             let mut px = 14;
-            let py = 122;
-            for &idx in self.pinned_indices.iter().take(4) {
-                let name = &self.all_apps[idx].name;
-                let short = if name.chars().count() > 11 {
-                    format!("{}…", name.chars().take(10).collect::<String>())
-                } else {
-                    name.clone()
-                };
-                let chip_w = (short.len() as i32 * 7 + 24).clamp(68, 102);
-                if px + chip_w > WIN_W - 14 {
+            let py = 164;
+            let tile = 42;
+            for &idx in self.pinned_indices.iter().take(8) {
+                if px + tile > WIN_W - 14 {
                     break;
                 }
                 self.pinned_rects.push((
@@ -220,17 +238,17 @@ impl LauncherState {
                     RECT {
                         left: px,
                         top: py,
-                        right: px + chip_w,
-                        bottom: py + 28,
+                        right: px + tile,
+                        bottom: py + tile,
                     },
                 ));
-                px += chip_w + 6;
+                px += tile + 8;
             }
-            self.list_top = 160;
+            self.list_top = 216;
         } else {
-            self.list_top = 124;
+            self.list_top = 164;
         }
-        self.list_bottom = WIN_H - 30;
+        self.list_bottom = WIN_H - 32;
     }
 
     fn load_icon_bitmap(&mut self, pkg: &str) {
@@ -296,7 +314,7 @@ pub fn run_app(
             app_ico,
             hwnd: HWND::default(),
             search_hwnd: HWND::default(),
-            edit_bg_brush: CreateSolidBrush(rgb(26, 29, 36)),
+            edit_bg_brush: CreateSolidBrush(rgb(28, 27, 40)),
             devices: Vec::new(),
             active_serial: String::new(),
             all_apps: Vec::new(),
@@ -306,14 +324,16 @@ pub fn run_app(
             scroll_y: 0,
             hover_row: None,
             hover_top: None,
+            hover_pin: None,
             status_text: "Mengecek perangkat Android...".into(),
             top_buttons: Vec::new(),
             pinned_rects: Vec::new(),
             icon_cache: HashMap::new(),
+            brand_bmp: decode_brand_bitmap(),
             pending_refresh: Arc::new(Mutex::new(None)),
             pending_status: Arc::new(Mutex::new(None)),
-            list_top: 124,
-            list_bottom: WIN_H - 30,
+            list_top: 164,
+            list_bottom: WIN_H - 32,
         });
         state.rebuild_layout();
 
@@ -360,6 +380,9 @@ pub fn run_app(
         // Add System Tray icon
         add_tray_icon(hwnd, &st.app_ico);
 
+        // Start shared phone telemetry poller (1 lightweight ADB call every 8s when active)
+        st.mgr.start_stats_poller(hwnd, WM_STATS_UPDATED);
+
         if !start_minimized {
             show_launcher(hwnd, st);
         }
@@ -376,13 +399,13 @@ pub fn run_app(
                     let ser = st.active_serial.clone();
                     if !ser.is_empty() {
                         st.mgr.launch_app(&ser, app, false);
-                        let _ = ShowWindow(hwnd, SW_HIDE);
+                        hide_launcher(hwnd, st);
                     }
                 }
                 continue;
             }
             if msg.message == WM_KEYDOWN && msg.wParam.0 == 0x1B && IsWindowVisible(hwnd).as_bool() {
-                let _ = ShowWindow(hwnd, SW_HIDE);
+                hide_launcher(hwnd, st);
                 continue;
             }
             let _ = TranslateMessage(&msg);
@@ -413,11 +436,17 @@ unsafe fn show_launcher(hwnd: HWND, st: &mut LauncherState) {
     let (px, py) = compute_popup_pos();
     let _ = SetWindowPos(hwnd, HWND_TOPMOST, px, py, 0, 0, SWP_NOSIZE);
     let _ = ShowWindow(hwnd, SW_SHOW);
+    st.mgr.launcher_visible.store(true, Ordering::SeqCst);
     let _ = SetForegroundWindow(hwnd);
     if !st.search_hwnd.0.is_null() {
         let _ = SetFocus(st.search_hwnd);
     }
     let _ = InvalidateRect(hwnd, None, false);
+}
+
+unsafe fn hide_launcher(hwnd: HWND, st: &LauncherState) {
+    let _ = ShowWindow(hwnd, SW_HIDE);
+    st.mgr.launcher_visible.store(false, Ordering::SeqCst);
 }
 
 unsafe fn add_tray_icon(hwnd: HWND, ico_path: &PathBuf) {
@@ -579,7 +608,7 @@ unsafe extern "system" fn launcher_wndproc(
                     | WS_VISIBLE
                     | windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE(ES_AUTOHSCROLL as u32),
                 24,
-                90,
+                130,
                 WIN_W - 48,
                 22,
                 hwnd,
@@ -615,8 +644,8 @@ unsafe extern "system" fn launcher_wndproc(
             if !ptr.is_null() {
                 let st = &*ptr;
                 let hdc = HDC(wparam.0 as *mut _);
-                SetTextColor(hdc, rgb(243, 244, 246));
-                SetBkColor(hdc, rgb(26, 29, 36));
+                SetTextColor(hdc, rgb(243, 244, 250));
+                SetBkColor(hdc, rgb(28, 27, 40));
                 return LRESULT(st.edit_bg_brush.0 as isize);
             }
             DefWindowProcW(hwnd, msg, wparam, lparam)
@@ -720,6 +749,7 @@ unsafe extern "system" fn launcher_wndproc(
                             .map(|dev| dev.serial.clone())
                             .unwrap_or_default();
                     }
+                    st.mgr.set_active_serial(&st.active_serial);
                     st.all_apps = d.apps;
                     st.status_text = d.status;
                     for i in 0..st.all_apps.len().min(30) {
@@ -755,6 +785,10 @@ unsafe extern "system" fn launcher_wndproc(
             }
             LRESULT(0)
         }
+        WM_STATS_UPDATED => {
+            let _ = InvalidateRect(hwnd, None, false);
+            LRESULT(0)
+        }
         WM_MOUSEWHEEL => {
             let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut LauncherState;
             if !ptr.is_null() {
@@ -775,6 +809,7 @@ unsafe extern "system" fn launcher_wndproc(
                 let x = (lparam.0 & 0xFFFF) as i16 as i32;
                 let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
                 let new_top = st.top_buttons.iter().position(|b| pt_in(b.rect, x, y));
+                let new_pin = st.pinned_rects.iter().position(|&(_, r)| pt_in(r, x, y));
                 let new_row = if y >= st.list_top && y < st.list_bottom {
                     let idx = ((y - st.list_top + st.scroll_y) / ROW_H) as usize;
                     if idx < st.filtered_indices.len() {
@@ -785,8 +820,9 @@ unsafe extern "system" fn launcher_wndproc(
                 } else {
                     None
                 };
-                if new_top != st.hover_top || new_row != st.hover_row {
+                if new_top != st.hover_top || new_pin != st.hover_pin || new_row != st.hover_row {
                     st.hover_top = new_top;
+                    st.hover_pin = new_pin;
                     st.hover_row = new_row;
                     let _ = InvalidateRect(hwnd, None, false);
                 }
@@ -1043,8 +1079,8 @@ unsafe fn paint_launcher(hwnd: HWND, st: &mut LauncherState) {
     let bmp = CreateCompatibleBitmap(hdc, WIN_W, WIN_H);
     let old_bmp = SelectObject(mem_dc, bmp);
 
-    // Main dark background
-    let bg = CreateSolidBrush(rgb(17, 19, 24));
+    // Main dark obsidian-violet background (Navio dark theme)
+    let bg = CreateSolidBrush(rgb(20, 19, 28));
     let full = RECT {
         left: 0,
         top: 0,
@@ -1053,8 +1089,8 @@ unsafe fn paint_launcher(hwnd: HWND, st: &mut LauncherState) {
     };
     FillRect(mem_dc, &full, bg);
 
-    // Outer border
-    let border_pen = CreatePen(PS_SOLID, 1, rgb(48, 54, 68));
+    // Outer subtle border
+    let border_pen = CreatePen(PS_SOLID, 1, rgb(48, 46, 68));
     let op = SelectObject(mem_dc, border_pen);
     let ob = SelectObject(mem_dc, bg);
     let _ = RoundRect(mem_dc, 0, 0, WIN_W, WIN_H, 24, 24);
@@ -1063,65 +1099,268 @@ unsafe fn paint_launcher(hwnd: HWND, st: &mut LauncherState) {
     let _ = DeleteObject(border_pen);
     let _ = DeleteObject(bg);
 
-    let font_title = make_font("Segoe UI", 18, FW_BOLD.0 as i32);
+    let font_title = make_font("Segoe UI", 19, FW_BOLD.0 as i32);
     let font_sm = make_font("Segoe UI", 13, FW_SEMIBOLD.0 as i32);
     let font_row = make_font("Segoe UI", 15, FW_SEMIBOLD.0 as i32);
-    let font_sub = make_font("Segoe UI", 12, FW_NORMAL.0 as i32);
-    let font_sym = make_font("Segoe UI Symbol", 14, FW_NORMAL.0 as i32);
+    let font_sub = make_font("Segoe UI", 13, FW_NORMAL.0 as i32);
+    let font_ico = make_font("Segoe Fluent Icons", 14, FW_NORMAL.0 as i32);
+    let font_ico_sm = make_font("Segoe Fluent Icons", 13, FW_NORMAL.0 as i32);
 
     SetBkMode(mem_dc, TRANSPARENT);
 
-    // Header title
+    // Pixel-cat brand avatar in header (26x26)
+    if let Some(ref bmp_data) = st.brand_bmp {
+        let bmi = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: bmp_data.w,
+                biHeight: -bmp_data.h,
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let _ = StretchDIBits(
+            mem_dc,
+            14,
+            11,
+            26,
+            26,
+            0,
+            0,
+            bmp_data.w,
+            bmp_data.h,
+            Some(bmp_data.bgra.as_ptr() as *const _),
+            &bmi,
+            DIB_RGB_COLORS,
+            SRCCOPY,
+        );
+    }
+
     let old_f = SelectObject(mem_dc, font_title);
-    SetTextColor(mem_dc, rgb(243, 244, 246));
+    SetTextColor(mem_dc, rgb(245, 243, 255));
     let mut r_title = RECT {
-        left: 16,
-        top: 10,
-        right: 170,
-        bottom: 36,
+        left: 46,
+        top: 11,
+        right: 174,
+        bottom: 37,
     };
     let mut t_title: Vec<u16> = "AndroidFloat".encode_utf16().collect();
     DrawTextW(mem_dc, &mut t_title, &mut r_title, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
 
-    // Device status badge next to title
+    // Device status pill next to title
     SelectObject(mem_dc, font_sub);
     let dev_badge = st
         .active_device()
         .map(|d| d.display_name())
         .unwrap_or_else(|| "Offline".into());
+    let online = st.active_device().is_some();
+    draw_round_box(
+        mem_dc,
+        RECT {
+            left: 166,
+            top: 13,
+            right: WIN_W - 46,
+            bottom: 35,
+        },
+        if online { rgb(28, 27, 44) } else { rgb(26, 25, 36) },
+        if online { rgb(66, 54, 112) } else { rgb(46, 44, 62) },
+        10,
+    );
     SetTextColor(
         mem_dc,
-        if st.active_device().is_some() {
-            rgb(52, 211, 153)
+        if online {
+            rgb(206, 192, 255)
         } else {
-            rgb(156, 163, 175)
+            rgb(152, 148, 178)
         },
     );
     let mut r_dev = RECT {
-        left: 136,
-        top: 12,
-        right: WIN_W - 44,
-        bottom: 34,
+        left: 174,
+        top: 13,
+        right: WIN_W - 52,
+        bottom: 35,
     };
     let mut t_dev: Vec<u16> = dev_badge.encode_utf16().collect();
     DrawTextW(mem_dc, &mut t_dev, &mut r_dev, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
 
-    // Top action buttons
-    SelectObject(mem_dc, font_sm);
+    // Top action buttons with native Fluent Icons
     for (i, b) in st.top_buttons.iter().enumerate() {
         let hovered = st.hover_top == Some(i);
-        let fill_col = if b.accent {
-            if hovered { rgb(22, 163, 120) } else { rgb(18, 125, 92) }
+        let (fill_col, border_col) = if b.accent {
+            if hovered {
+                (rgb(139, 92, 246), rgb(167, 139, 250))
+            } else {
+                (rgb(124, 58, 237), rgb(139, 92, 246))
+            }
         } else if hovered {
-            rgb(44, 50, 64)
+            (rgb(40, 38, 58), rgb(68, 64, 98))
         } else {
-            rgb(28, 32, 42)
+            (rgb(28, 27, 40), rgb(46, 44, 66))
         };
-        draw_round_box(mem_dc, b.rect, fill_col, rgb(52, 60, 76), 10);
-        SetTextColor(mem_dc, rgb(243, 244, 246));
-        let mut r = b.rect;
-        let mut txt: Vec<u16> = b.label.encode_utf16().collect();
-        DrawTextW(mem_dc, &mut txt, &mut r, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+        draw_round_box(mem_dc, b.rect, fill_col, border_col, 10);
+        SetTextColor(mem_dc, rgb(245, 243, 255));
+
+        if !b.glyph.is_empty() && !b.label.is_empty() {
+            SelectObject(mem_dc, font_ico_sm);
+            let mut gr = RECT {
+                left: b.rect.left + 6,
+                top: b.rect.top,
+                right: b.rect.left + 22,
+                bottom: b.rect.bottom,
+            };
+            let mut g: Vec<u16> = b.glyph.encode_utf16().collect();
+            DrawTextW(mem_dc, &mut g, &mut gr, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+
+            SelectObject(mem_dc, font_sm);
+            let mut tr = RECT {
+                left: b.rect.left + 21,
+                top: b.rect.top,
+                right: b.rect.right - 5,
+                bottom: b.rect.bottom,
+            };
+            let mut txt: Vec<u16> = b.label.encode_utf16().collect();
+            DrawTextW(mem_dc, &mut txt, &mut tr, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+        } else if !b.glyph.is_empty() {
+            SelectObject(mem_dc, font_ico_sm);
+            let mut r = b.rect;
+            let mut g: Vec<u16> = b.glyph.encode_utf16().collect();
+            DrawTextW(mem_dc, &mut g, &mut r, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+        } else {
+            SelectObject(mem_dc, font_sm);
+            let mut r = b.rect;
+            let mut txt: Vec<u16> = b.label.encode_utf16().collect();
+            DrawTextW(mem_dc, &mut txt, &mut r, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+        }
+    }
+
+    // Modern Violet-Tinted Telemetry Card (Battery, CPU, RAM + RAM bar)
+    let stats_box = RECT {
+        left: 14,
+        top: 83,
+        right: WIN_W - 14,
+        bottom: 119,
+    };
+    draw_round_box(mem_dc, stats_box, rgb(28, 25, 46), rgb(64, 52, 108), 12);
+    let stats_opt = st.mgr.phone_stats.lock().unwrap().clone();
+    if let Some(s) = stats_opt {
+        let content_bottom = stats_box.bottom - 5;
+
+        // 1. Battery + temp
+        let bat_col = if s.battery_temp_c >= 44.0 || s.battery_pct <= 15 {
+            rgb(252, 165, 165)
+        } else if s.battery_temp_c >= 40.0 || s.battery_pct <= 20 {
+            rgb(253, 224, 71)
+        } else if s.charging {
+            rgb(52, 211, 153)
+        } else {
+            rgb(240, 238, 252)
+        };
+        SetTextColor(mem_dc, bat_col);
+        SelectObject(mem_dc, font_ico_sm);
+        let mut r_bi = RECT {
+            left: stats_box.left + 8,
+            top: stats_box.top + 1,
+            right: stats_box.left + 26,
+            bottom: content_bottom,
+        };
+        let mut t_bi: Vec<u16> = (if s.charging { GLYPH_BATTERY_CHG } else { GLYPH_BATTERY })
+            .encode_utf16()
+            .collect();
+        DrawTextW(mem_dc, &mut t_bi, &mut r_bi, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+
+        SelectObject(mem_dc, font_sm);
+        let mut r_bat = RECT {
+            left: stats_box.left + 26,
+            top: stats_box.top + 1,
+            right: stats_box.left + 132,
+            bottom: content_bottom,
+        };
+        let mut t_bat: Vec<u16> = format!("{}% · {:.1}°C", s.battery_pct, s.battery_temp_c)
+            .encode_utf16()
+            .collect();
+        DrawTextW(mem_dc, &mut t_bat, &mut r_bat, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+
+        // 2. Processor icon + CPU % + temp
+        let cpu_hot = s.cpu_temp_c.unwrap_or(0.0);
+        let cpu_col = if cpu_hot >= 80.0 {
+            rgb(252, 165, 165)
+        } else if cpu_hot >= 70.0 {
+            rgb(253, 224, 71)
+        } else {
+            rgb(206, 192, 255)
+        };
+        SetTextColor(mem_dc, cpu_col);
+        SelectObject(mem_dc, font_ico_sm);
+        let mut r_ci = RECT {
+            left: stats_box.left + 136,
+            top: stats_box.top + 1,
+            right: stats_box.left + 154,
+            bottom: content_bottom,
+        };
+        let mut t_ci: Vec<u16> = GLYPH_CPU.encode_utf16().collect();
+        DrawTextW(mem_dc, &mut t_ci, &mut r_ci, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+
+        SelectObject(mem_dc, font_sm);
+        let cpu_txt = match (s.cpu_pct, s.cpu_temp_c) {
+            (Some(p), Some(t)) => format!("{}% · {:.0}°C", p, t),
+            (Some(p), None) => format!("{}%", p),
+            (None, Some(t)) => format!("{:.0}°C", t),
+            (None, None) => "—".into(),
+        };
+        let mut r_cpu = RECT {
+            left: stats_box.left + 154,
+            top: stats_box.top + 1,
+            right: stats_box.left + 250,
+            bottom: content_bottom,
+        };
+        let mut t_cpu: Vec<u16> = cpu_txt.encode_utf16().collect();
+        DrawTextW(mem_dc, &mut t_cpu, &mut r_cpu, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+
+        // 3. RAM
+        let ram_txt = if s.ram_total_gb > 0.1 {
+            format!("RAM {:.1}/{:.0}G ({}%)", s.ram_used_gb, s.ram_total_gb, s.ram_pct)
+        } else {
+            "RAM —".into()
+        };
+        let mut r_ram = RECT {
+            left: stats_box.left + 250,
+            top: stats_box.top + 1,
+            right: stats_box.right - 8,
+            bottom: content_bottom,
+        };
+        SetTextColor(mem_dc, rgb(192, 188, 222));
+        let mut t_ram: Vec<u16> = ram_txt.encode_utf16().collect();
+        DrawTextW(mem_dc, &mut t_ram, &mut r_ram, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+
+        // Mini violet RAM progress bar along bottom edge (Navio card touch)
+        let bar_l = stats_box.left + 10;
+        let bar_r = stats_box.right - 10;
+        let bar_y = stats_box.bottom - 5;
+        let track = RECT { left: bar_l, top: bar_y, right: bar_r, bottom: bar_y + 2 };
+        let tr_br = CreateSolidBrush(rgb(48, 42, 78));
+        FillRect(mem_dc, &track, tr_br);
+        let _ = DeleteObject(tr_br);
+        let fw = (((bar_r - bar_l) as f32) * (s.ram_pct as f32 / 100.0).clamp(0.0, 1.0)) as i32;
+        if fw > 0 {
+            let fill = RECT { left: bar_l, top: bar_y, right: bar_l + fw, bottom: bar_y + 2 };
+            let fl_br = CreateSolidBrush(rgb(139, 92, 246));
+            FillRect(mem_dc, &fill, fl_br);
+            let _ = DeleteObject(fl_br);
+        }
+    } else {
+        SelectObject(mem_dc, font_sub);
+        let msg = if online {
+            "Membaca sensor baterai, suhu, CPU & RAM HP..."
+        } else {
+            "HP offline — sambungkan USB atau Wi-Fi untuk pantau baterai & suhu"
+        };
+        SetTextColor(mem_dc, rgb(134, 130, 162));
+        let mut r_msg = stats_box;
+        let mut t_msg: Vec<u16> = msg.encode_utf16().collect();
+        DrawTextW(mem_dc, &mut t_msg, &mut r_msg, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
     }
 
     // Search box rounded container
@@ -1129,28 +1368,80 @@ unsafe fn paint_launcher(hwnd: HWND, st: &mut LauncherState) {
         mem_dc,
         RECT {
             left: 14,
-            top: 84,
+            top: 125,
             right: WIN_W - 14,
-            bottom: 116,
+            bottom: 157,
         },
-        rgb(26, 29, 36),
-        rgb(55, 63, 80),
+        rgb(28, 27, 40),
+        rgb(52, 49, 74),
         12,
     );
 
-    // Pinned favorite chips
+    // Pinned favorite app icon tiles (app logos instead of text chips!)
     if !st.pinned_rects.is_empty() {
-        SelectObject(mem_dc, font_sm);
-        for &(idx, rect) in &st.pinned_rects {
-            draw_round_box(mem_dc, rect, rgb(26, 34, 46), rgb(45, 74, 92), 12);
-            SetTextColor(mem_dc, rgb(226, 232, 240));
-            let mut r = rect;
-            let mut txt: Vec<u16> = format!("★ {}", st.all_apps[idx].name).encode_utf16().collect();
-            DrawTextW(mem_dc, &mut txt, &mut r, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+        for pi in 0..st.pinned_rects.len() {
+            let (idx, rect) = st.pinned_rects[pi];
+            let is_hov = st.hover_pin == Some(pi);
+            draw_round_box(
+                mem_dc,
+                rect,
+                if is_hov { rgb(44, 40, 68) } else { rgb(28, 27, 40) },
+                if is_hov { rgb(139, 92, 246) } else { rgb(48, 46, 68) },
+                12,
+            );
+            let pkg = st.all_apps[idx].package_name.clone();
+            st.load_icon_bitmap(&pkg);
+            let ix = rect.left + 6;
+            let iy = rect.top + 6;
+            if let Some(bmp_data) = st.icon_cache.get(&pkg) {
+                let bmi = BITMAPINFO {
+                    bmiHeader: BITMAPINFOHEADER {
+                        biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                        biWidth: bmp_data.w,
+                        biHeight: -bmp_data.h,
+                        biPlanes: 1,
+                        biBitCount: 32,
+                        biCompression: BI_RGB.0,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                };
+                let _ = StretchDIBits(
+                    mem_dc,
+                    ix,
+                    iy,
+                    30,
+                    30,
+                    0,
+                    0,
+                    bmp_data.w,
+                    bmp_data.h,
+                    Some(bmp_data.bgra.as_ptr() as *const _),
+                    &bmi,
+                    DIB_RGB_COLORS,
+                    SRCCOPY,
+                );
+            } else {
+                SelectObject(mem_dc, font_row);
+                SetTextColor(mem_dc, rgb(196, 181, 253));
+                let initial = st.all_apps[idx]
+                    .name
+                    .chars()
+                    .next()
+                    .unwrap_or('A')
+                    .to_uppercase()
+                    .to_string();
+                let mut r_init = rect;
+                let mut t_init: Vec<u16> = initial.encode_utf16().collect();
+                DrawTextW(mem_dc, &mut t_init, &mut r_init, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+            }
         }
     }
 
-    // App list rows (clipped inside [list_top..list_bottom])
+    // App list rows (strictly clipped inside [list_top..list_bottom] — zero footer bleed!)
+    let saved_dc = SaveDC(mem_dc);
+    let _ = IntersectClipRect(mem_dc, 0, st.list_top, WIN_W, st.list_bottom);
+
     let start_idx = (st.scroll_y / ROW_H).max(0) as usize;
     let visible_count = ((st.list_bottom - st.list_top) / ROW_H + 2) as usize;
     let end_idx = (start_idx + visible_count).min(st.filtered_indices.len());
@@ -1168,17 +1459,23 @@ unsafe fn paint_launcher(hwnd: HWND, st: &mut LauncherState) {
             bottom: y + ROW_H - 2,
         };
         let is_hover = st.hover_row == Some(vis);
-        draw_round_box(
-            mem_dc,
-            row_rect,
-            if is_hover { rgb(34, 40, 52) } else { rgb(23, 26, 33) },
-            if is_hover { rgb(66, 78, 100) } else { rgb(34, 38, 48) },
-            10,
-        );
+        if is_hover {
+            draw_round_box(mem_dc, row_rect, rgb(34, 32, 50), rgb(64, 58, 96), 12);
+            // Sleek left violet accent bar on hover (Navio style)
+            let accent_bar = RECT {
+                left: row_rect.left + 1,
+                top: row_rect.top + 10,
+                right: row_rect.left + 4,
+                bottom: row_rect.bottom - 10,
+            };
+            let abr = CreateSolidBrush(rgb(139, 92, 246));
+            FillRect(mem_dc, &accent_bar, abr);
+            let _ = DeleteObject(abr);
+        }
 
         let pkg = st.all_apps[app_idx].package_name.clone();
         st.load_icon_bitmap(&pkg);
-        let ix = row_rect.left + 8;
+        let ix = row_rect.left + 10;
         let iy = row_rect.top + 6;
         if let Some(bmp_data) = st.icon_cache.get(&pkg) {
             let bmi = BITMAPINFO {
@@ -1209,7 +1506,6 @@ unsafe fn paint_launcher(hwnd: HWND, st: &mut LauncherState) {
                 SRCCOPY,
             );
         } else {
-            // Fallback letter badge
             draw_round_box(
                 mem_dc,
                 RECT {
@@ -1218,12 +1514,12 @@ unsafe fn paint_launcher(hwnd: HWND, st: &mut LauncherState) {
                     right: ix + 32,
                     bottom: iy + 32,
                 },
-                rgb(38, 46, 62),
-                rgb(60, 72, 94),
-                8,
+                rgb(36, 33, 56),
+                rgb(64, 56, 102),
+                10,
             );
             SelectObject(mem_dc, font_row);
-            SetTextColor(mem_dc, rgb(148, 163, 184));
+            SetTextColor(mem_dc, rgb(196, 181, 253));
             let initial = st.all_apps[app_idx]
                 .name
                 .chars()
@@ -1243,9 +1539,9 @@ unsafe fn paint_launcher(hwnd: HWND, st: &mut LauncherState) {
 
         // App name + package name
         SelectObject(mem_dc, font_row);
-        SetTextColor(mem_dc, rgb(243, 244, 246));
+        SetTextColor(mem_dc, rgb(245, 243, 255));
         let mut r_name = RECT {
-            left: ix + 40,
+            left: ix + 42,
             top: row_rect.top + 4,
             right: WIN_W - 108,
             bottom: row_rect.top + 24,
@@ -1254,9 +1550,9 @@ unsafe fn paint_launcher(hwnd: HWND, st: &mut LauncherState) {
         DrawTextW(mem_dc, &mut t_name, &mut r_name, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
 
         SelectObject(mem_dc, font_sub);
-        SetTextColor(mem_dc, rgb(125, 135, 152));
+        SetTextColor(mem_dc, rgb(134, 130, 162));
         let mut r_pkg = RECT {
-            left: ix + 40,
+            left: ix + 42,
             top: row_rect.top + 23,
             right: WIN_W - 108,
             bottom: row_rect.bottom - 3,
@@ -1264,14 +1560,15 @@ unsafe fn paint_launcher(hwnd: HWND, st: &mut LauncherState) {
         let mut t_pkg: Vec<u16> = st.all_apps[app_idx].package_name.encode_utf16().collect();
         DrawTextW(mem_dc, &mut t_pkg, &mut r_pkg, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
 
-        // Row action icons: ★, ⚙, ↗
-        SelectObject(mem_dc, font_sym);
+        // Row action icons: Star, Settings, Shortcut (crisp Fluent glyphs)
+        SelectObject(mem_dc, font_ico);
+        let pinned = st.all_apps[app_idx].is_pinned;
         SetTextColor(
             mem_dc,
-            if st.all_apps[app_idx].is_pinned {
+            if pinned {
                 rgb(250, 204, 21)
             } else {
-                rgb(120, 130, 148)
+                rgb(112, 108, 138)
             },
         );
         let mut r_pin = RECT {
@@ -1280,17 +1577,19 @@ unsafe fn paint_launcher(hwnd: HWND, st: &mut LauncherState) {
             right: WIN_W - 74,
             bottom: row_rect.bottom,
         };
-        let mut t_pin: Vec<u16> = "★".encode_utf16().collect();
+        let mut t_pin: Vec<u16> = (if pinned { GLYPH_STAR_FILL } else { GLYPH_STAR_OUT })
+            .encode_utf16()
+            .collect();
         DrawTextW(mem_dc, &mut t_pin, &mut r_pin, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
 
-        SetTextColor(mem_dc, rgb(160, 170, 188));
+        SetTextColor(mem_dc, rgb(156, 152, 184));
         let mut r_set = RECT {
             left: WIN_W - 72,
             top: row_rect.top,
             right: WIN_W - 44,
             bottom: row_rect.bottom,
         };
-        let mut t_set: Vec<u16> = "⚙".encode_utf16().collect();
+        let mut t_set: Vec<u16> = GLYPH_SETTINGS.encode_utf16().collect();
         DrawTextW(mem_dc, &mut t_set, &mut r_set, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
 
         let mut r_lnk = RECT {
@@ -1299,30 +1598,45 @@ unsafe fn paint_launcher(hwnd: HWND, st: &mut LauncherState) {
             right: WIN_W - 14,
             bottom: row_rect.bottom,
         };
-        let mut t_lnk: Vec<u16> = "↗".encode_utf16().collect();
+        let mut t_lnk: Vec<u16> = GLYPH_SHORTCUT.encode_utf16().collect();
         DrawTextW(mem_dc, &mut t_lnk, &mut r_lnk, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
     }
 
-    // Footer status bar (covers any scrolled-past list edge cleanly)
-    let foot_br = CreateSolidBrush(rgb(17, 19, 24));
-    let foot_rect = RECT {
-        left: 2,
-        top: st.list_bottom,
-        right: WIN_W - 2,
-        bottom: WIN_H - 2,
-    };
-    FillRect(mem_dc, &foot_rect, foot_br);
-    let _ = DeleteObject(foot_br);
+    let _ = RestoreDC(mem_dc, saved_dc);
 
+    // Subtle hairline separator above footer
+    let sep_br = CreateSolidBrush(rgb(40, 38, 56));
+    FillRect(
+        mem_dc,
+        &RECT {
+            left: 14,
+            top: st.list_bottom,
+            right: WIN_W - 14,
+            bottom: st.list_bottom + 1,
+        },
+        sep_br,
+    );
+    let _ = DeleteObject(sep_br);
+
+    // Footer status bar (shows hovered favorite app name when hovering icon rail!)
     SelectObject(mem_dc, font_sub);
-    SetTextColor(mem_dc, rgb(156, 163, 175));
+    SetTextColor(mem_dc, rgb(152, 148, 180));
+    let footer_txt = if let Some(pi) = st.hover_pin {
+        if let Some(&(app_idx, _)) = st.pinned_rects.get(pi) {
+            format!("Buka cepat: {}", st.all_apps[app_idx].name)
+        } else {
+            st.status_text.clone()
+        }
+    } else {
+        st.status_text.clone()
+    };
     let mut r_status = RECT {
         left: 16,
-        top: st.list_bottom + 2,
+        top: st.list_bottom + 3,
         right: WIN_W - 16,
         bottom: WIN_H - 6,
     };
-    let mut t_status: Vec<u16> = st.status_text.encode_utf16().collect();
+    let mut t_status: Vec<u16> = footer_txt.encode_utf16().collect();
     DrawTextW(mem_dc, &mut t_status, &mut r_status, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
 
     SelectObject(mem_dc, old_f);
@@ -1330,7 +1644,8 @@ unsafe fn paint_launcher(hwnd: HWND, st: &mut LauncherState) {
     let _ = DeleteObject(font_sm);
     let _ = DeleteObject(font_row);
     let _ = DeleteObject(font_sub);
-    let _ = DeleteObject(font_sym);
+    let _ = DeleteObject(font_ico);
+    let _ = DeleteObject(font_ico_sm);
 
     let _ = BitBlt(hdc, 0, 0, WIN_W, WIN_H, mem_dc, 0, 0, SRCCOPY);
     SelectObject(mem_dc, old_bmp);
@@ -1369,4 +1684,19 @@ unsafe fn draw_round_box(hdc: HDC, r: RECT, fill: COLORREF, border: COLORREF, ra
     SelectObject(hdc, ob);
     let _ = DeleteObject(pen);
     let _ = DeleteObject(br);
+}
+
+fn decode_brand_bitmap() -> Option<CachedBitmap> {
+    let img = image::load_from_memory(BRAND_PNG).ok()?;
+    let small = img
+        .resize_exact(26, 26, image::imageops::FilterType::Nearest)
+        .to_rgba8();
+    let mut bgra = Vec::with_capacity((26 * 26 * 4) as usize);
+    for px in small.pixels() {
+        bgra.push(px[2]);
+        bgra.push(px[1]);
+        bgra.push(px[0]);
+        bgra.push(px[3]);
+    }
+    Some(CachedBitmap { w: 26, h: 26, bgra })
 }

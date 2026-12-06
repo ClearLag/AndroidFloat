@@ -1,3 +1,4 @@
+use crate::adb::PhoneStats;
 use crate::audio;
 use crate::session::{SessionManager, SessionState};
 use crate::win32_util::{self, to_wide};
@@ -7,16 +8,18 @@ use std::time::Instant;
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    BeginPaint, CreateFontW, CreatePen, CreateRoundRectRgn, CreateSolidBrush, DeleteObject,
-    DrawTextW, EndPaint, FillRect, GetMonitorInfoW, InvalidateRect, MonitorFromWindow, RoundRect,
-    SelectObject, SetBkMode, SetTextColor, SetWindowRgn, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS,
-    DEFAULT_CHARSET, DEFAULT_PITCH, DT_CENTER, DT_SINGLELINE, DT_VCENTER, FF_SWISS, FW_SEMIBOLD,
-    MONITORINFO, MONITOR_DEFAULTTONEAREST, OUT_DEFAULT_PRECIS, PAINTSTRUCT, PS_SOLID, TRANSPARENT,
+    BeginPaint, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, CreateFontW, CreatePen,
+    CreateRoundRectRgn, CreateSolidBrush, DeleteDC, DeleteObject, DrawTextW, EndPaint, FillRect,
+    GetMonitorInfoW, InvalidateRect, MonitorFromWindow, RoundRect, SelectObject, SetBkMode,
+    SetTextColor, SetWindowRgn, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET,
+    DEFAULT_PITCH, DT_CENTER, DT_SINGLELINE, DT_VCENTER, FF_SWISS, FW_NORMAL, FW_SEMIBOLD,
+    MONITORINFO, MONITOR_DEFAULTTONEAREST, OUT_DEFAULT_PRECIS, PAINTSTRUCT, PS_SOLID, SRCCOPY,
+    TRANSPARENT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    RegisterHotKey, ReleaseCapture, SetCapture, UnregisterHotKey, HOT_KEY_MODIFIERS, MOD_NOREPEAT,
-    VK_ESCAPE,
+    RegisterHotKey, ReleaseCapture, SetCapture, TrackMouseEvent, UnregisterHotKey,
+    HOT_KEY_MODIFIERS, MOD_NOREPEAT, TME_LEAVE, TRACKMOUSEEVENT, VK_ESCAPE,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetForegroundWindow,
@@ -24,17 +27,37 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage, CREATESTRUCTW,
     CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA, HWND_NOTOPMOST, HWND_TOPMOST, IDC_HAND, MSG,
     SWP_NOACTIVATE, SWP_SHOWWINDOW, SW_HIDE, SW_SHOWNOACTIVATE, WM_CREATE, WM_DESTROY, WM_HOTKEY,
-    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEACTIVATE, WM_PAINT, WM_TIMER, WNDCLASSW,
-    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_PAINT,
+    WM_TIMER, WNDCLASSW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
+
+const WM_MOUSELEAVE: u32 = 0x02A3;
 
 const MA_NOACTIVATE: isize = 3;
 const TIMER_TRACK: usize = 1;
 const ESC_HOTKEY_ID: i32 = 9102;
-const BAR_W: i32 = 368;
 const BAR_H: i32 = 38;
 const PILL_W: i32 = 64;
 const PILL_H: i32 = 24;
+
+// Segoe Fluent Icons / Segoe MDL2 Assets codepoints (native Windows 10/11 vector glyphs)
+const GLYPH_BACK: &str = "\u{E72B}";
+const GLYPH_HOME: &str = "\u{E80F}";
+const GLYPH_RECENTS: &str = "\u{E7C4}";
+const GLYPH_ROTATE: &str = "\u{E7AD}";
+const GLYPH_CAMERA: &str = "\u{E722}";
+const GLYPH_CHECK: &str = "\u{E73E}";
+const GLYPH_FULLSCREEN: &str = "\u{E740}";
+const GLYPH_PIN_FILLED: &str = "\u{E718}";
+const GLYPH_PIN_OUTLINE: &str = "\u{E840}";
+const GLYPH_VOLUME: &str = "\u{E767}";
+const GLYPH_MUTE: &str = "\u{E74F}";
+const GLYPH_MOON: &str = "\u{E708}";
+const GLYPH_BATTERY: &str = "\u{E83F}";
+const GLYPH_BATTERY_CHG: &str = "\u{E85A}";
+const GLYPH_CPU: &str = "\u{E950}";
+const GLYPH_CHEVRON_DOWN: &str = "\u{E70D}";
+const GLYPH_CHEVRON_UP: &str = "\u{E70E}";
 
 static REGISTER_CLASS_ONCE: Once = Once::new();
 
@@ -55,8 +78,10 @@ enum BtnId {
 struct HitBtn {
     id: BtnId,
     rect: RECT,
-    label: String,
+    glyph: &'static str,
+    badge: Option<&'static str>,
     accent: bool,
+    muted: bool,
 }
 
 struct MiniBarData {
@@ -66,25 +91,44 @@ struct MiniBarData {
     esc_armed: bool,
     visible: bool,
     dragging_slider: bool,
+    tracking_leave: bool,
     hover_idx: Option<usize>,
+    hover_pill: bool,
     screenshot_flash_until: Option<Instant>,
+    bar_w: i32,
+    applied_w: i32,
     slider_rect: RECT,
+    bat_rect: Option<RECT>,
+    cpu_rect: Option<RECT>,
+    last_stats: Option<PhoneStats>,
+    dividers_x: Vec<i32>,
     buttons: Vec<HitBtn>,
 }
 
 impl MiniBarData {
     fn rebuild_layout(&mut self) {
         self.buttons.clear();
+        self.dividers_x.clear();
         if self.minimized {
             self.slider_rect = RECT::default();
+            self.bat_rect = None;
+            self.cpu_rect = None;
             return;
         }
+
         let prof = self.session.profile.lock().unwrap().clone();
-        let mut x = 8;
+        let is_mirror_main = self.session.is_mirror_main;
+        let mut x = 10;
         let y = 5;
         let h = 28;
 
-        let mut push_btn = |x: &mut i32, id: BtnId, w: i32, label: &str, accent: bool| {
+        let mut push_btn = |x: &mut i32,
+                            id: BtnId,
+                            w: i32,
+                            glyph: &'static str,
+                            badge: Option<&'static str>,
+                            accent: bool,
+                            muted: bool| {
             self.buttons.push(HitBtn {
                 id,
                 rect: RECT {
@@ -93,20 +137,38 @@ impl MiniBarData {
                     right: *x + w,
                     bottom: y + h,
                 },
-                label: label.to_string(),
+                glyph,
+                badge,
                 accent,
+                muted,
             });
-            *x += w + 2;
+            *x += w + 3;
         };
 
-        push_btn(&mut x, BtnId::Back, 26, "◀", false);
-        push_btn(&mut x, BtnId::Home, 24, "●", false);
-        push_btn(&mut x, BtnId::Recents, 26, "▢", false);
-        x += 6; // divider
+        let mut push_divider = |x: &mut i32| {
+            *x += 3;
+            self.dividers_x.push(*x);
+            *x += 7;
+        };
 
-        let rot_label = if prof.landscape { "↻ L" } else { "↻ P" };
-        push_btn(&mut x, BtnId::Rotate, 38, rot_label, prof.landscape);
+        // Group 1: Navigation (Home & Recents only shown in Mirror Main Screen mode)
+        push_btn(&mut x, BtnId::Back, 28, GLYPH_BACK, None, false, false);
+        if is_mirror_main {
+            push_btn(&mut x, BtnId::Home, 28, GLYPH_HOME, None, false, false);
+            push_btn(&mut x, BtnId::Recents, 28, GLYPH_RECENTS, None, false, false);
+        }
+        push_divider(&mut x);
 
+        // Group 2: Display & Capture
+        push_btn(
+            &mut x,
+            BtnId::Rotate,
+            40,
+            GLYPH_ROTATE,
+            Some(if prof.landscape { "L" } else { "P" }),
+            prof.landscape,
+            false,
+        );
         let shot_flashing = self
             .screenshot_flash_until
             .map(|t| Instant::now() < t)
@@ -115,20 +177,40 @@ impl MiniBarData {
             &mut x,
             BtnId::Screenshot,
             28,
-            if shot_flashing { "✓" } else { "📷" },
+            if shot_flashing {
+                GLYPH_CHECK
+            } else {
+                GLYPH_CAMERA
+            },
+            None,
             shot_flashing,
+            false,
         );
-        push_btn(&mut x, BtnId::Fullscreen, 28, "⛶", false);
-        push_btn(&mut x, BtnId::Pin, 26, "📌", prof.always_on_top);
+        push_btn(
+            &mut x,
+            BtnId::Fullscreen,
+            28,
+            GLYPH_FULLSCREEN,
+            None,
+            false,
+            false,
+        );
+        push_divider(&mut x);
+
+        // Group 3: Audio (Mute toggle + sleek rounded volume slider)
         push_btn(
             &mut x,
             BtnId::Audio,
-            26,
-            if prof.audio_enabled { "🔊" } else { "🔇" },
+            28,
+            if prof.audio_enabled {
+                GLYPH_VOLUME
+            } else {
+                GLYPH_MUTE
+            },
+            None,
             false,
+            !prof.audio_enabled,
         );
-
-        // Volume slider
         self.slider_rect = RECT {
             left: x + 2,
             top: y,
@@ -136,10 +218,72 @@ impl MiniBarData {
             bottom: y + h,
         };
         x += 68;
+        push_divider(&mut x);
 
-        push_btn(&mut x, BtnId::ScreenOff, 26, "🌙", false);
-        x += 4;
-        push_btn(&mut x, BtnId::Minimize, 22, "−", false);
+        // Group 4: Window utilities
+        push_btn(
+            &mut x,
+            BtnId::Pin,
+            28,
+            if prof.always_on_top {
+                GLYPH_PIN_FILLED
+            } else {
+                GLYPH_PIN_OUTLINE
+            },
+            None,
+            prof.always_on_top,
+            false,
+        );
+        push_btn(&mut x, BtnId::ScreenOff, 28, GLYPH_MOON, None, false, false);
+
+        // Compact battery + CPU telemetry pills (with native Fluent icons)
+        if let Some(ref s) = self.last_stats {
+            push_divider(&mut x);
+            let bat_w = 88;
+            self.bat_rect = Some(RECT {
+                left: x,
+                top: y + 1,
+                right: x + bat_w,
+                bottom: y + h - 1,
+            });
+            x += bat_w + 4;
+
+            if s.cpu_pct.is_some() || s.cpu_temp_c.is_some() {
+                let cpu_w = 88;
+                self.cpu_rect = Some(RECT {
+                    left: x,
+                    top: y + 1,
+                    right: x + cpu_w,
+                    bottom: y + h - 1,
+                });
+                x += cpu_w + 4;
+            } else {
+                self.cpu_rect = None;
+            }
+        } else {
+            self.bat_rect = None;
+            self.cpu_rect = None;
+        }
+
+        push_btn(
+            &mut x,
+            BtnId::Minimize,
+            26,
+            GLYPH_CHEVRON_DOWN,
+            None,
+            false,
+            true,
+        );
+
+        self.bar_w = x + 7; // symmetrical right padding
+    }
+
+    fn current_size(&self) -> (i32, i32) {
+        if self.minimized {
+            (PILL_W, PILL_H)
+        } else {
+            (self.bar_w.max(260), BAR_H)
+        }
     }
 }
 
@@ -161,6 +305,7 @@ pub fn spawn_minibar(session: Arc<SessionState>, mgr: Arc<SessionManager>) {
             });
 
             let minimized = session.profile.lock().unwrap().mini_bar_minimized;
+            let initial_stats = mgr.phone_stats.lock().unwrap().clone();
             let mut data = Box::new(MiniBarData {
                 session,
                 mgr,
@@ -168,19 +313,23 @@ pub fn spawn_minibar(session: Arc<SessionState>, mgr: Arc<SessionManager>) {
                 esc_armed: false,
                 visible: false,
                 dragging_slider: false,
+                tracking_leave: false,
                 hover_idx: None,
+                hover_pill: false,
                 screenshot_flash_until: None,
+                bar_w: 320,
+                applied_w: 0,
                 slider_rect: RECT::default(),
+                bat_rect: None,
+                cpu_rect: None,
+                last_stats: initial_stats,
+                dividers_x: Vec::new(),
                 buttons: Vec::new(),
             });
             data.rebuild_layout();
 
-            let (w, h) = if minimized {
-                (PILL_W, PILL_H)
-            } else {
-                (BAR_W, BAR_H)
-            };
-
+            let (w, h) = data.current_size();
+            data.applied_w = w;
             let raw_ptr = Box::into_raw(data);
             let hwnd = CreateWindowExW(
                 WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST,
@@ -205,7 +354,7 @@ pub fn spawn_minibar(session: Arc<SessionState>, mgr: Arc<SessionManager>) {
                 }
             };
 
-            apply_rounded_region(hwnd, w, h, if minimized { 10 } else { 12 });
+            apply_rounded_region(hwnd, w, h, if minimized { 12 } else { 19 });
             let _ = SetTimer(hwnd, TIMER_TRACK, 50, None);
 
             let mut msg = MSG::default();
@@ -279,9 +428,24 @@ unsafe extern "system" fn minibar_wndproc(
             let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut MiniBarData;
             if !ptr.is_null() {
                 let data = &mut *ptr;
+                if !data.tracking_leave {
+                    let mut tme = TRACKMOUSEEVENT {
+                        cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                        dwFlags: TME_LEAVE,
+                        hwndTrack: hwnd,
+                        dwHoverTime: 0,
+                    };
+                    let _ = TrackMouseEvent(&mut tme);
+                    data.tracking_leave = true;
+                }
                 let x = (lparam.0 & 0xFFFF) as i16 as i32;
                 let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
-                if data.dragging_slider {
+                if data.minimized {
+                    if !data.hover_pill {
+                        data.hover_pill = true;
+                        let _ = InvalidateRect(hwnd, None, false);
+                    }
+                } else if data.dragging_slider {
                     update_slider_from_x(hwnd, data, x);
                 } else {
                     let new_hover = data.buttons.iter().position(|b| pt_in_rect(b.rect, x, y));
@@ -289,6 +453,19 @@ unsafe extern "system" fn minibar_wndproc(
                         data.hover_idx = new_hover;
                         let _ = InvalidateRect(hwnd, None, false);
                     }
+                }
+            }
+            LRESULT(0)
+        }
+        WM_MOUSELEAVE => {
+            let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut MiniBarData;
+            if !ptr.is_null() {
+                let data = &mut *ptr;
+                data.tracking_leave = false;
+                if data.hover_idx.is_some() || data.hover_pill {
+                    data.hover_idx = None;
+                    data.hover_pill = false;
+                    let _ = InvalidateRect(hwnd, None, false);
                 }
             }
             LRESULT(0)
@@ -357,13 +534,25 @@ unsafe fn tick_track(hwnd: HWND, data: &mut MiniBarData) {
         return;
     }
 
-    // Clear expired screenshot flash
     if let Some(until) = data.screenshot_flash_until {
         if Instant::now() >= until {
             data.screenshot_flash_until = None;
             data.rebuild_layout();
             let _ = InvalidateRect(hwnd, None, false);
         }
+    }
+
+    // Sync shared phone telemetry (battery % & temp) without extra ADB calls
+    let current_stats = data.mgr.phone_stats.lock().unwrap().clone();
+    if current_stats != data.last_stats {
+        data.last_stats = current_stats;
+        data.rebuild_layout();
+        let (w, h) = data.current_size();
+        if w != data.applied_w {
+            data.applied_w = w;
+            apply_rounded_region(hwnd, w, h, if data.minimized { 12 } else { 19 });
+        }
+        let _ = InvalidateRect(hwnd, None, false);
     }
 
     if win32_util::is_window_minimized_or_hidden(target) {
@@ -380,7 +569,6 @@ unsafe fn tick_track(hwnd: HWND, data: &mut MiniBarData) {
         None => return,
     };
 
-    // Check fullscreen against physical monitor bounds BEFORE showing (zero flicker!)
     let mon = MonitorFromWindow(target, MONITOR_DEFAULTTONEAREST);
     let mut mi = MONITORINFO {
         cbSize: std::mem::size_of::<MONITORINFO>() as u32,
@@ -405,17 +593,12 @@ unsafe fn tick_track(hwnd: HWND, data: &mut MiniBarData) {
 
     set_esc_armed(hwnd, data, false);
 
-    let (bar_w, bar_h) = if data.minimized {
-        (PILL_W, PILL_H)
-    } else {
-        (BAR_W, BAR_H)
-    };
-
+    let (bar_w, bar_h) = data.current_size();
     let work_bottom = mi.rcWork.bottom;
     let (target_x, target_y) = if data.minimized {
         let x = rect.right - bar_w - 6;
-        let y = if rect.bottom + bar_h + 4 <= work_bottom {
-            rect.bottom + 4
+        let y = if rect.bottom + bar_h + 6 <= work_bottom {
+            rect.bottom + 6
         } else {
             rect.bottom - bar_h - 6
         };
@@ -464,6 +647,8 @@ unsafe fn set_esc_armed(hwnd: HWND, data: &mut MiniBarData, armed: bool) {
 
 unsafe fn toggle_minimized(hwnd: HWND, data: &mut MiniBarData) {
     data.minimized = !data.minimized;
+    data.hover_idx = None;
+    data.hover_pill = false;
     {
         data.session.profile.lock().unwrap().mini_bar_minimized = data.minimized;
         let mut cfg = data.mgr.config.lock().unwrap();
@@ -472,19 +657,16 @@ unsafe fn toggle_minimized(hwnd: HWND, data: &mut MiniBarData) {
         cfg.save();
     }
     data.rebuild_layout();
-    let (w, h) = if data.minimized {
-        (PILL_W, PILL_H)
-    } else {
-        (BAR_W, BAR_H)
-    };
-    apply_rounded_region(hwnd, w, h, if data.minimized { 10 } else { 12 });
+    let (w, h) = data.current_size();
+    data.applied_w = w;
+    apply_rounded_region(hwnd, w, h, if data.minimized { 12 } else { 19 });
     let _ = InvalidateRect(hwnd, None, false);
 }
 
 unsafe fn update_slider_from_x(hwnd: HWND, data: &mut MiniBarData, x: i32) {
     let r = data.slider_rect;
-    let span = (r.right - r.left).max(1) as f32;
-    let pct = ((x - r.left) as f32 / span).clamp(0.0, 1.0);
+    let span = (r.right - r.left - 8).max(1) as f32;
+    let pct = ((x - (r.left + 4)) as f32 / span).clamp(0.0, 1.0);
     {
         let mut p = data.session.profile.lock().unwrap();
         p.volume = pct;
@@ -518,7 +700,8 @@ unsafe fn handle_btn_click(hwnd: HWND, data: &mut MiniBarData, id: BtnId) {
         }
         BtnId::Screenshot => {
             let app_name = data.session.app.name.clone();
-            data.screenshot_flash_until = Some(Instant::now() + std::time::Duration::from_millis(1200));
+            data.screenshot_flash_until =
+                Some(Instant::now() + std::time::Duration::from_millis(1200));
             data.rebuild_layout();
             let _ = InvalidateRect(hwnd, None, false);
             std::thread::spawn(move || {
@@ -570,43 +753,14 @@ unsafe fn handle_btn_click(hwnd: HWND, data: &mut MiniBarData, id: BtnId) {
     }
 }
 
-unsafe fn paint_minibar(hwnd: HWND, data: &MiniBarData) {
-    let mut ps = PAINTSTRUCT::default();
-    let hdc = BeginPaint(hwnd, &mut ps);
-
-    let (w, h) = if data.minimized {
-        (PILL_W, PILL_H)
-    } else {
-        (BAR_W, BAR_H)
-    };
-
-    let bg = CreateSolidBrush(rgb(22, 25, 32));
-    let full = RECT {
-        left: 0,
-        top: 0,
-        right: w,
-        bottom: h,
-    };
-    FillRect(hdc, &full, bg);
-
-    // Subtle border
-    let pen = CreatePen(PS_SOLID, 1, rgb(58, 65, 80));
-    let old_pen = SelectObject(hdc, pen);
-    let old_brush = SelectObject(hdc, bg);
-    let radius = if data.minimized { 20 } else { 24 };
-    let _ = RoundRect(hdc, 0, 0, w, h, radius, radius);
-    SelectObject(hdc, old_pen);
-    SelectObject(hdc, old_brush);
-    let _ = DeleteObject(pen);
-    let _ = DeleteObject(bg);
-
-    let font_face = to_wide("Segoe UI Symbol");
-    let font = CreateFontW(
-        if data.minimized { 13 } else { 15 },
+unsafe fn create_ui_font(face: &str, height: i32, bold: bool) -> windows::Win32::Graphics::Gdi::HFONT {
+    let wface = to_wide(face);
+    CreateFontW(
+        height,
         0,
         0,
         0,
-        FW_SEMIBOLD.0 as i32,
+        if bold { FW_SEMIBOLD.0 } else { FW_NORMAL.0 } as i32,
         0,
         0,
         0,
@@ -615,87 +769,284 @@ unsafe fn paint_minibar(hwnd: HWND, data: &MiniBarData) {
         CLIP_DEFAULT_PRECIS.0 as u32,
         CLEARTYPE_QUALITY.0 as u32,
         (DEFAULT_PITCH.0 | FF_SWISS.0) as u32,
-        PCWSTR(font_face.as_ptr()),
+        PCWSTR(wface.as_ptr()),
+    )
+}
+
+unsafe fn draw_pill(
+    hdc: windows::Win32::Graphics::Gdi::HDC,
+    r: RECT,
+    radius: i32,
+    fill: COLORREF,
+    border: COLORREF,
+) {
+    let br = CreateSolidBrush(fill);
+    let pen = CreatePen(PS_SOLID, 1, border);
+    let ob = SelectObject(hdc, br);
+    let op = SelectObject(hdc, pen);
+    let _ = RoundRect(hdc, r.left, r.top, r.right, r.bottom, radius, radius);
+    SelectObject(hdc, op);
+    SelectObject(hdc, ob);
+    let _ = DeleteObject(pen);
+    let _ = DeleteObject(br);
+}
+
+unsafe fn paint_minibar(hwnd: HWND, data: &MiniBarData) {
+    let mut ps = PAINTSTRUCT::default();
+    let hdc_win = BeginPaint(hwnd, &mut ps);
+    let (w, h) = data.current_size();
+
+    // Double-buffered offscreen DC to eliminate flicker
+    let hdc = CreateCompatibleDC(hdc_win);
+    let bmp = CreateCompatibleBitmap(hdc_win, w, h);
+    let old_bmp = SelectObject(hdc, bmp);
+
+    let full = RECT {
+        left: 0,
+        top: 0,
+        right: w,
+        bottom: h,
+    };
+    let bg_color = if data.minimized && data.hover_pill {
+        rgb(34, 32, 48)
+    } else {
+        rgb(20, 19, 28)
+    };
+    let border_color = rgb(48, 46, 68);
+
+    let bg = CreateSolidBrush(bg_color);
+    FillRect(hdc, &full, bg);
+    let _ = DeleteObject(bg);
+    draw_pill(
+        hdc,
+        full,
+        if data.minimized { 24 } else { 38 },
+        bg_color,
+        border_color,
     );
-    let old_font = SelectObject(hdc, font);
+
+    // Windows 11 Segoe Fluent Icons (auto-falls back to Segoe MDL2 Assets on Win10)
+    let icon_font = create_ui_font("Segoe Fluent Icons", if data.minimized { 11 } else { 14 }, false);
+    let text_font = create_ui_font("Segoe UI", 12, true);
+    let old_font = SelectObject(hdc, icon_font);
     SetBkMode(hdc, TRANSPARENT);
 
     if data.minimized {
-        SetTextColor(hdc, rgb(209, 213, 219));
-        let mut r = full;
-        let mut txt: Vec<u16> = "▲ Nav".encode_utf16().collect();
-        DrawTextW(hdc, &mut txt, &mut r, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+        SetTextColor(hdc, rgb(214, 219, 228));
+        let mut ir = RECT {
+            left: 8,
+            top: 0,
+            right: 24,
+            bottom: h,
+        };
+        let mut g: Vec<u16> = GLYPH_CHEVRON_UP.encode_utf16().collect();
+        DrawTextW(hdc, &mut g, &mut ir, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+
+        SelectObject(hdc, text_font);
+        let mut tr = RECT {
+            left: 24,
+            top: 0,
+            right: w - 6,
+            bottom: h,
+        };
+        let mut lbl: Vec<u16> = "Nav".encode_utf16().collect();
+        DrawTextW(hdc, &mut lbl, &mut tr, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
     } else {
+        // Subtle vertical group dividers
+        let div_br = CreateSolidBrush(rgb(46, 44, 66));
+        for &dx in &data.dividers_x {
+            let dr = RECT {
+                left: dx,
+                top: 11,
+                right: dx + 1,
+                bottom: h - 11,
+            };
+            FillRect(hdc, &dr, div_br);
+        }
+        let _ = DeleteObject(div_br);
+
         for (i, b) in data.buttons.iter().enumerate() {
-            if data.hover_idx == Some(i) {
-                let hbr = CreateSolidBrush(rgb(42, 48, 62));
-                let hpen = CreatePen(PS_SOLID, 1, rgb(42, 48, 62));
-                let op = SelectObject(hdc, hpen);
-                let ob = SelectObject(hdc, hbr);
-                let _ = RoundRect(hdc, b.rect.left, b.rect.top, b.rect.right, b.rect.bottom, 10, 10);
-                SelectObject(hdc, op);
-                SelectObject(hdc, ob);
-                let _ = DeleteObject(hpen);
-                let _ = DeleteObject(hbr);
-            }
-            SetTextColor(
-                hdc,
-                if b.accent {
-                    rgb(52, 211, 153)
+            let hovered = data.hover_idx == Some(i);
+            if b.accent {
+                let fill = if hovered {
+                    rgb(68, 46, 118)
                 } else {
-                    rgb(229, 231, 235)
-                },
-            );
-            let mut r = b.rect;
-            let mut txt: Vec<u16> = b.label.encode_utf16().collect();
-            DrawTextW(
-                hdc,
-                &mut txt,
-                &mut r,
-                DT_CENTER | DT_VCENTER | DT_SINGLELINE,
-            );
+                    rgb(52, 36, 94)
+                };
+                draw_pill(hdc, b.rect, 14, fill, rgb(124, 92, 214));
+            } else if hovered {
+                draw_pill(hdc, b.rect, 14, rgb(36, 34, 52), rgb(58, 54, 84));
+            }
+
+            let fg = if b.accent {
+                rgb(196, 181, 253)
+            } else if b.muted {
+                rgb(142, 138, 168)
+            } else if hovered {
+                rgb(255, 255, 255)
+            } else {
+                rgb(224, 222, 238)
+            };
+            SetTextColor(hdc, fg);
+
+            if let Some(badge) = b.badge {
+                // Split glyph + compact P/L label
+                SelectObject(hdc, icon_font);
+                let mut gr = RECT {
+                    left: b.rect.left + 3,
+                    top: b.rect.top,
+                    right: b.rect.left + 23,
+                    bottom: b.rect.bottom,
+                };
+                let mut g: Vec<u16> = b.glyph.encode_utf16().collect();
+                DrawTextW(hdc, &mut g, &mut gr, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+
+                SelectObject(hdc, text_font);
+                let mut tr = RECT {
+                    left: b.rect.left + 22,
+                    top: b.rect.top,
+                    right: b.rect.right - 3,
+                    bottom: b.rect.bottom,
+                };
+                let mut t: Vec<u16> = badge.encode_utf16().collect();
+                DrawTextW(hdc, &mut t, &mut tr, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+            } else {
+                SelectObject(hdc, icon_font);
+                let mut r = b.rect;
+                let mut g: Vec<u16> = b.glyph.encode_utf16().collect();
+                DrawTextW(hdc, &mut g, &mut r, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+            }
         }
 
-        // Draw volume slider
+        // Sleek rounded volume slider
         let sr = data.slider_rect;
         let cy = (sr.top + sr.bottom) / 2;
         let track = RECT {
-            left: sr.left + 2,
+            left: sr.left + 4,
             top: cy - 2,
-            right: sr.right - 2,
-            bottom: cy + 2,
+            right: sr.right - 4,
+            bottom: cy + 3,
         };
-        let track_br = CreateSolidBrush(rgb(60, 68, 84));
-        FillRect(hdc, &track, track_br);
-        let _ = DeleteObject(track_br);
+        draw_pill(hdc, track, 4, rgb(48, 46, 68), rgb(48, 46, 68));
 
         let prof = data.session.profile.lock().unwrap();
         let vol = if prof.audio_enabled { prof.volume } else { 0.0 };
-        let fill_w = ((track.right - track.left) as f32 * vol.clamp(0.0, 1.0)) as i32;
-        let filled = RECT {
-            left: track.left,
-            top: track.top,
-            right: track.left + fill_w,
-            bottom: track.bottom,
-        };
-        let fill_br = CreateSolidBrush(rgb(52, 211, 153));
-        FillRect(hdc, &filled, fill_br);
-        let _ = DeleteObject(fill_br);
+        let track_w = (track.right - track.left).max(1);
+        let fill_w = (track_w as f32 * vol.clamp(0.0, 1.0)) as i32;
+        if fill_w > 2 {
+            let filled = RECT {
+                left: track.left,
+                top: track.top,
+                right: track.left + fill_w,
+                bottom: track.bottom,
+            };
+            draw_pill(hdc, filled, 4, rgb(139, 92, 246), rgb(139, 92, 246));
+        }
 
-        // Slider knob
+        // Smooth circular thumb with crisp dark ring
         let kx = track.left + fill_w;
-        let knob_br = CreateSolidBrush(rgb(243, 244, 246));
-        let knob_pen = CreatePen(PS_SOLID, 1, rgb(243, 244, 246));
-        let op = SelectObject(hdc, knob_pen);
-        let ob = SelectObject(hdc, knob_br);
-        let _ = RoundRect(hdc, kx - 5, cy - 5, kx + 5, cy + 5, 10, 10);
-        SelectObject(hdc, op);
-        SelectObject(hdc, ob);
-        let _ = DeleteObject(knob_pen);
-        let _ = DeleteObject(knob_br);
+        let knob = RECT {
+            left: kx - 6,
+            top: cy - 6,
+            right: kx + 6,
+            bottom: cy + 6,
+        };
+        draw_pill(hdc, knob, 12, rgb(245, 243, 255), rgb(20, 19, 28));
+
+        let sm_icon_font = create_ui_font("Segoe Fluent Icons", 13, false);
+        let sm_text_font = create_ui_font("Segoe UI", 13, true);
+
+        // Compact battery + temperature status pill with Battery Fluent glyph
+        if let (Some(br), Some(ref s)) = (data.bat_rect, &data.last_stats) {
+            let (bg_c, bd_c, fg_c) = if s.battery_temp_c >= 44.0 || s.battery_pct <= 15 {
+                (rgb(64, 24, 30), rgb(138, 46, 56), rgb(252, 165, 165))
+            } else if s.battery_temp_c >= 40.0 || s.battery_pct <= 20 {
+                (rgb(60, 44, 20), rgb(132, 94, 34), rgb(253, 224, 71))
+            } else if s.charging {
+                (rgb(20, 52, 44), rgb(40, 102, 82), rgb(52, 211, 153))
+            } else {
+                (rgb(30, 29, 44), rgb(50, 48, 72), rgb(224, 222, 242))
+            };
+            draw_pill(hdc, br, 12, bg_c, bd_c);
+            SetTextColor(hdc, fg_c);
+
+            SelectObject(hdc, sm_icon_font);
+            let mut ir = RECT {
+                left: br.left + 4,
+                top: br.top,
+                right: br.left + 22,
+                bottom: br.bottom,
+            };
+            let mut g: Vec<u16> = (if s.charging { GLYPH_BATTERY_CHG } else { GLYPH_BATTERY })
+                .encode_utf16()
+                .collect();
+            DrawTextW(hdc, &mut g, &mut ir, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+
+            SelectObject(hdc, sm_text_font);
+            let mut tr = RECT {
+                left: br.left + 21,
+                top: br.top,
+                right: br.right - 4,
+                bottom: br.bottom,
+            };
+            let mut t: Vec<u16> = format!("{}% {:.0}°", s.battery_pct, s.battery_temp_c)
+                .encode_utf16()
+                .collect();
+            DrawTextW(hdc, &mut t, &mut tr, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+        }
+
+        // Compact CPU usage + temperature pill with Processor Fluent glyph
+        if let (Some(cr), Some(ref s)) = (data.cpu_rect, &data.last_stats) {
+            let cpu_t = s.cpu_temp_c.unwrap_or(0.0);
+            let (bg_c, bd_c, fg_c) = if cpu_t >= 80.0 {
+                (rgb(64, 24, 30), rgb(138, 46, 56), rgb(252, 165, 165))
+            } else if cpu_t >= 70.0 {
+                (rgb(60, 44, 20), rgb(132, 94, 34), rgb(253, 224, 71))
+            } else {
+                (rgb(30, 29, 44), rgb(50, 48, 72), rgb(210, 196, 255))
+            };
+            draw_pill(hdc, cr, 12, bg_c, bd_c);
+            SetTextColor(hdc, fg_c);
+
+            SelectObject(hdc, sm_icon_font);
+            let mut ir = RECT {
+                left: cr.left + 4,
+                top: cr.top,
+                right: cr.left + 22,
+                bottom: cr.bottom,
+            };
+            let mut g: Vec<u16> = GLYPH_CPU.encode_utf16().collect();
+            DrawTextW(hdc, &mut g, &mut ir, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+
+            SelectObject(hdc, sm_text_font);
+            let mut tr = RECT {
+                left: cr.left + 21,
+                top: cr.top,
+                right: cr.right - 4,
+                bottom: cr.bottom,
+            };
+            let label = match (s.cpu_pct, s.cpu_temp_c) {
+                (Some(p), Some(t)) => format!("{}% {:.0}°", p, t),
+                (Some(p), None) => format!("{}%", p),
+                (None, Some(t)) => format!("{:.0}°", t),
+                (None, None) => "—".into(),
+            };
+            let mut t: Vec<u16> = label.encode_utf16().collect();
+            DrawTextW(hdc, &mut t, &mut tr, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+        }
+
+        let _ = DeleteObject(sm_icon_font);
+        let _ = DeleteObject(sm_text_font);
     }
 
     SelectObject(hdc, old_font);
-    let _ = DeleteObject(font);
+    let _ = DeleteObject(icon_font);
+    let _ = DeleteObject(text_font);
+
+    let _ = BitBlt(hdc_win, 0, 0, w, h, hdc, 0, 0, SRCCOPY);
+    SelectObject(hdc, old_bmp);
+    let _ = DeleteObject(bmp);
+    let _ = DeleteDC(hdc);
+
     let _ = EndPaint(hwnd, &ps);
 }
