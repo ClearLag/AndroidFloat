@@ -216,6 +216,7 @@ impl SessionManager {
                 quality.bitrate_arg().into(),
                 "--max-fps".into(),
                 "60".into(),
+                "--no-mouse-hover".into(),
             ];
 
             if is_mirror_main {
@@ -262,6 +263,9 @@ impl SessionManager {
                         sv.insert(serial_owned.clone(), v);
                         should_boost = true;
                     }
+                    // Prevent Android Deep/Light Doze from freezing virtual-display UI threads
+                    // while the physical phone screen is off (restored when all sessions close).
+                    mgr.adb.set_device_idle_enabled(&serial_owned, false);
                 }
             }
 
@@ -443,6 +447,7 @@ impl SessionManager {
                 let saved = mgr.saved_volumes.lock().unwrap().remove(&serial_owned);
                 if let Some((orig, max)) = saved {
                     std::thread::sleep(std::time::Duration::from_millis(500));
+                    mgr.adb.set_device_idle_enabled(&serial_owned, true);
                     if let Some((cur, _)) = mgr.adb.get_media_volume(&serial_owned) {
                         if (cur - orig).abs() >= 5 {
                             let pct = if max > 0 {
@@ -502,6 +507,7 @@ impl SessionManager {
             let adb = self.adb.clone();
             std::thread::spawn(move || {
                 std::thread::sleep(std::time::Duration::from_millis(400));
+                adb.set_device_idle_enabled(&serial, true);
                 if let Some((cur, _)) = adb.get_media_volume(&serial) {
                     if (cur - orig).abs() >= 5 {
                         let pct = if max > 0 {

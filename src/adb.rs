@@ -423,6 +423,17 @@ fn extract_ipv4_after_inet(text: &str) -> Option<String> {
 }
 
 impl AdbService {
+    pub fn set_device_idle_enabled(&self, serial: &str, enabled: bool) {
+        if serial.is_empty() {
+            return;
+        }
+        let arg = if enabled { "enable" } else { "disable" };
+        let _ = self.run_cmd(
+            &self.adb_path,
+            &["-s", serial, "shell", "dumpsys", "deviceidle", arg],
+        );
+    }
+
     pub fn get_phone_stats(&self, serial: &str) -> Option<PhoneStats> {
         if serial.is_empty() {
             return None;
