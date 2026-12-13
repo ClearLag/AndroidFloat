@@ -1,8 +1,8 @@
 # Third-Party Notices
 
-Standalone release builds of **AndroidFloat** embed pre-built binaries from the following open-source projects (extracted at runtime into `%LOCALAPPDATA%\AndroidFloat\scrcpy-5.0.1\`):
+Standalone release builds of **AndroidFloat** embed pre-built binaries from the following open-source projects (extracted at runtime into `%LOCALAPPDATA%\AndroidFloat\scrcpy-5.1\`):
 
-1. **scrcpy** (v5.0.1) — https://github.com/Genymobile/scrcpy  
+1. **scrcpy** (v5.1) — https://github.com/Genymobile/scrcpy  
    Licensed under the Apache License, Version 2.0.
 2. **Android Debug Bridge (`adb`, `AdbWinApi.dll`, `AdbWinUsbApi.dll`)** — Android Open Source Project  
    Licensed under the Apache License, Version 2.0.

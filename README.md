@@ -11,7 +11,7 @@
 
 **AndroidFloat** is a lightweight, native Rust + Win32 launcher built on top of [`scrcpy`](https://github.com/Genymobile/scrcpy) virtual displays (`--new-display`). Instead of mirroring your entire phone inside a heavy desktop shell, AndroidFloat launches individual Android apps (like Gojek, WhatsApp, YouTube, Shopee, etc.) directly as independent floating Windows windows — while your phone's physical screen stays off.
 
-The release binary bundles `scrcpy 5.0.1` and `adb` inside a single self-extracting executable (~12 MB) with an embedded native Windows icon — requiring **no .NET runtime**, **no `windres`**, and **no manual setup** on any Windows 10/11 PC.
+The release binary bundles `scrcpy 5.1` and `adb 37.0.4` inside a single self-extracting executable (~12.4 MB) with an embedded native Windows icon — requiring **no .NET runtime**, **no `windres`**, and **no manual setup** on any Windows 10/11 PC.
 
 ### Features
 
@@ -21,10 +21,10 @@ The release binary bundles `scrcpy 5.0.1` and `adb` inside a single self-extract
   - **Floating Mini Nav Bar**: Compact Battery & CPU pills with automatic overheating & low-battery color alerts (amber ≥40°C / ≤20%, red ≥44°C / ≤15%).
 - **Native Floating App Windows** — Each app opens in its own floating window with its real Android app icon injected into the Windows titlebar & taskbar.
 - **Auto-Adapting Portrait & Tablet Landscape** — Portrait automatically adapts to any connected phone's native resolution & DPI (`--new-display`); Landscape uses a crisp `1920×1080 / 320 DPI` layout with clean orientation restart.
-- **Modern Floating Mini Nav Bar (Minimizable)** — Double-buffered zero-flicker pill bar using `Segoe Fluent Icons` that tracks each window and hides cleanly in fullscreen:
+- **Compact 2-Row Floating Mini Nav Bar (Minimizable)** — Sleek `330×58 px` double-buffered zero-flicker dock using `Segoe Fluent Icons` that sits cleanly under portrait windows without overhang and hides in fullscreen:
   - **Context-Aware Navigation**: Clean `Back` button in single-app mode; `Back`, `Home`, and `Recents` automatically shown in Mirror Main Screen mode.
   - **Rotate (`P` / `L`)**: Portrait ↔ Landscape toggle with live orientation indicator.
-  - **Instant Screenshot**: Copies directly to Windows Clipboard + saves PNG to `Pictures\AndroidFloat\`.
+  - **Instant Screenshot**: Captures the virtual display window directly on Windows, copies to Clipboard + saves PNG to `Pictures\AndroidFloat\`.
   - **True Fullscreen**: Exit anytime with `Esc` or `Alt + F`.
   - **Per-App Audio Control**: Instant Mute & rounded Volume Slider via Windows Core Audio API (without restarting `scrcpy`).
   - **Always on Top**, **Turn Off Physical Phone Screen**, **Live Battery & CPU Pills**, and **Minimize** into a compact `Nav` pill.
@@ -48,7 +48,7 @@ Requires Rust (`x86_64-pc-windows-gnu` or `x86_64-pc-windows-msvc`). `build.rs` 
 
 ```powershell
 # 1. Place scrcpy-win64 binaries into assets/scrcpy-bundle.zip (or run the helper script)
-.\scripts\prepare-scrcpy.ps1 -ScrcpyDir "C:\scrcpy-win64-v5.0.1"
+.\scripts\prepare-scrcpy.ps1 -ScrcpyDir "C:\scrcpy-win64-v5.1"
 
 # 2. Build release binary
 cargo build --release
@@ -64,7 +64,7 @@ The standalone executable will be generated at `target\release\AndroidFloat.exe`
 
 **AndroidFloat** adalah launcher ringan berbahan **Rust + Win32 native** yang memanfaatkan fitur *virtual display* (`--new-display`) dari [`scrcpy`](https://github.com/Genymobile/scrcpy). Aplikasi Android favoritmu (Gojek, WhatsApp, YouTube, Shopee, dll.) langsung terbuka sebagai **jendela melayang mandiri di Windows** tanpa emulator dan tanpa menyalakan layar fisik HP.
 
-Versi rilisnya sudah membundel `scrcpy 5.0.1` + `adb` dalam **1 file `.exe` utuh (~12 MB)** lengkap dengan ikon aplikasi native — gak perlu install .NET dan gak perlu setup manual di PC Windows 10/11 mana pun.
+Versi rilisnya sudah membundel `scrcpy 5.1` + `adb 37.0.4` dalam **1 file `.exe` utuh (~12,4 MB)** lengkap dengan ikon aplikasi native — gak perlu install .NET dan gak perlu setup manual di PC Windows 10/11 mana pun.
 
 ### Fitur Utama
 
@@ -74,10 +74,10 @@ Versi rilisnya sudah membundel `scrcpy 5.0.1` + `adb` dalam **1 file `.exe` utuh
   - **Floating Mini Nav Bar**: Pill mungil Baterai & CPU yang otomatis berubah **kuning** (≥40°C / ≤20%) atau **merah** (≥44°C / ≤15%) jika HP mulai kepanasan.
 - **Jendela Melayang + Logo Asli** — Tiap app muncul melayang dengan ikon asli Android di titlebar & taskbar Windows.
 - **Portrait Auto-Adapt & Landscape Rapi** — Portrait otomatis menyesuaikan resolusi & DPI asli HP apa pun yang terhubung; Landscape pakai skala tablet `1920×1080 / 320 DPI`.
-- **Floating Mini Nav Bar Modern (Bisa Di-minimize)** — Mengikuti tiap window app, bebas kedip (*double-buffered*), dan otomatis ngumpet pas fullscreen:
+- **Floating Mini Nav Bar 2-Baris Ramping (Bisa Di-minimize)** — Dock kompak `330×58 px` yang pas di bawah jendela portrait tanpa melebar, bebas kedip (*double-buffered*), dan otomatis ngumpet pas fullscreen:
   - **Navigasi Kontekstual**: Tombol `Back` bersih di mode 1 app; `Back`, `Home`, & `Recents` otomatis muncul di mode Mirror Layar Utama HP.
   - **Rotate (`P` / `L`)**: Indikator & tombol putar Portrait ↔ Landscape.
-  - **Screenshot Cepat**: Langsung masuk Clipboard Windows (tinggal `Ctrl + V`) + simpan PNG ke `Pictures\AndroidFloat\`.
+  - **Screenshot Instan**: Capture langsung jendela virtual display di Windows, masuk Clipboard (`Ctrl + V`) + simpan PNG ke `Pictures\AndroidFloat\`.
   - **True Fullscreen**: Keluar kapan saja pakai `Esc` atau `Alt + F`.
   - **Kontrol Audio Instan**: Mute & Slider Volume per-app tanpa restart `scrcpy`.
   - **Always on Top**, **Matikan Layar Fisik HP**, **Pill Baterai & CPU**, dan **Minimize** jadi pill mungil `Nav`.
