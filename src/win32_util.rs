@@ -2,21 +2,30 @@ use std::ffi::OsStr;
 use std::os::windows::ffi::OsStrExt;
 use std::path::Path;
 use windows::core::PCWSTR;
-use windows::Win32::Foundation::{BOOL, HWND, LPARAM, RECT, WPARAM};
+use windows::Win32::Foundation::{BOOL, HWND, LPARAM, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{
     DwmGetWindowAttribute, DwmSetWindowAttribute, DWMWA_EXTENDED_FRAME_BOUNDS,
     DWMWA_USE_IMMERSIVE_DARK_MODE,
+};
+use windows::Win32::Graphics::Gdi::{
+    BitBlt, ClientToScreen, CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, GetDC,
+    ReleaseDC, SelectObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HDC, SRCCOPY,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, VIRTUAL_KEY, VK_F,
     VK_MENU,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    DestroyIcon, EnumWindows, GetWindowRect, GetWindowThreadProcessId, IsIconic, IsWindow,
-    IsWindowVisible, LoadImageW, SendMessageW, SetForegroundWindow, SetWindowPos, HICON,
+    DestroyIcon, EnumWindows, GetClientRect, GetWindowRect, GetWindowThreadProcessId, IsIconic,
+    IsWindow, IsWindowVisible, LoadImageW, SendMessageW, SetForegroundWindow, SetWindowPos, HICON,
     HWND_NOTOPMOST, HWND_TOPMOST, ICON_BIG, ICON_SMALL, IMAGE_ICON, LR_LOADFROMFILE, SWP_NOACTIVATE,
     SWP_NOMOVE, SWP_NOSIZE, WM_SETICON,
 };
+
+#[link(name = "user32")]
+extern "system" {
+    fn PrintWindow(hwnd: HWND, hdcblt: HDC, nflags: u32) -> BOOL;
+}
 
 pub fn to_wide(s: &str) -> Vec<u16> {
     OsStr::new(s).encode_wide().chain(std::iter::once(0)).collect()
@@ -211,5 +220,113 @@ pub fn send_alt_f(hwnd: HWND) {
             make_key(VK_MENU, true),
         ];
         let _ = SendInput(&inputs, std::mem::size_of::<INPUT>() as i32);
+    }
+}
+
+/// Captures the client area of a window (e.g., scrcpy's SDL3 viewport) as RGBA bytes.
+/// Uses PrintWindow(PW_CLIENTONLY | PW_RENDERFULLCONTENT) first so it works on virtual
+/// displays where Android's `screencap -d` fails, with a screen BitBlt fallback.
+pub fn capture_window_client_rgba(hwnd: HWND) -> Option<(u32, u32, Vec<u8>)> {
+    unsafe {
+        if hwnd.0.is_null() || !IsWindow(hwnd).as_bool() || IsIconic(hwnd).as_bool() {
+            return None;
+        }
+        let mut cr = RECT::default();
+        if GetClientRect(hwnd, &mut cr).is_err() {
+            return None;
+        }
+        let w = cr.right - cr.left;
+        let h = cr.bottom - cr.top;
+        if w <= 8 || h <= 8 {
+            return None;
+        }
+
+        let screen_dc = GetDC(HWND::default());
+        if screen_dc.0.is_null() {
+            return None;
+        }
+        let mem_dc = CreateCompatibleDC(screen_dc);
+        if mem_dc.0.is_null() {
+            let _ = ReleaseDC(HWND::default(), screen_dc);
+            return None;
+        }
+
+        let bmi = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: w,
+                biHeight: -h, // top-down
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+
+        let mut bits: *mut std::ffi::c_void = std::ptr::null_mut();
+        let hbmp = match CreateDIBSection(mem_dc, &bmi, DIB_RGB_COLORS, &mut bits, None, 0) {
+            Ok(b) if !b.0.is_null() && !bits.is_null() => b,
+            _ => {
+                let _ = DeleteDC(mem_dc);
+                let _ = ReleaseDC(HWND::default(), screen_dc);
+                return None;
+            }
+        };
+        let old_bmp = SelectObject(mem_dc, hbmp);
+
+        // PW_CLIENTONLY (0x1) | PW_RENDERFULLCONTENT (0x2)
+        let ok = PrintWindow(hwnd, mem_dc, 0x3).as_bool();
+        let total_bytes = (w as usize) * (h as usize) * 4;
+        let src = std::slice::from_raw_parts(bits as *const u8, total_bytes);
+
+        let has_content = |buf: &[u8]| -> bool {
+            let pixels = buf.len() / 4;
+            if pixels == 0 {
+                return false;
+            }
+            let step = (pixels / 64).max(1);
+            let mut i = 0;
+            while i < pixels {
+                let o = i * 4;
+                if buf[o] != 0 || buf[o + 1] != 0 || buf[o + 2] != 0 {
+                    return true;
+                }
+                i += step;
+            }
+            false
+        };
+
+        let captured = if ok && has_content(src) {
+            true
+        } else {
+            // Fallback: capture from desktop DC at client rect coordinates
+            let mut pt = POINT { x: 0, y: 0 };
+            if ClientToScreen(hwnd, &mut pt).as_bool() {
+                BitBlt(mem_dc, 0, 0, w, h, screen_dc, pt.x, pt.y, SRCCOPY).is_ok()
+                    && has_content(src)
+            } else {
+                false
+            }
+        };
+
+        let result = if captured {
+            let mut rgba = vec![0u8; total_bytes];
+            for (dst_px, src_px) in rgba.chunks_exact_mut(4).zip(src.chunks_exact(4)) {
+                dst_px[0] = src_px[2]; // R
+                dst_px[1] = src_px[1]; // G
+                dst_px[2] = src_px[0]; // B
+                dst_px[3] = 255;       // opaque alpha
+            }
+            Some((w as u32, h as u32, rgba))
+        } else {
+            None
+        };
+
+        SelectObject(mem_dc, old_bmp);
+        let _ = DeleteObject(hbmp);
+        let _ = DeleteDC(mem_dc);
+        let _ = ReleaseDC(HWND::default(), screen_dc);
+        result
     }
 }

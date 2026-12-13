@@ -36,7 +36,8 @@ const WM_MOUSELEAVE: u32 = 0x02A3;
 const MA_NOACTIVATE: isize = 3;
 const TIMER_TRACK: usize = 1;
 const ESC_HOTKEY_ID: i32 = 9102;
-const BAR_H: i32 = 38;
+const BAR_H_SINGLE: i32 = 34;
+const BAR_H_DOUBLE: i32 = 58;
 const PILL_W: i32 = 64;
 const PILL_H: i32 = 24;
 
@@ -96,7 +97,9 @@ struct MiniBarData {
     hover_pill: bool,
     screenshot_flash_until: Option<Instant>,
     bar_w: i32,
+    bar_h: i32,
     applied_w: i32,
+    applied_h: i32,
     slider_rect: RECT,
     bat_rect: Option<RECT>,
     cpu_rect: Option<RECT>,
@@ -118,9 +121,9 @@ impl MiniBarData {
 
         let prof = self.session.profile.lock().unwrap().clone();
         let is_mirror_main = self.session.is_mirror_main;
-        let mut x = 10;
-        let y = 5;
-        let h = 28;
+        let mut x = 8;
+        let y = 4;
+        let h = 26;
 
         let mut push_btn = |x: &mut i32,
                             id: BtnId,
@@ -142,20 +145,21 @@ impl MiniBarData {
                 accent,
                 muted,
             });
-            *x += w + 3;
+            *x += w + 2;
         };
 
         let mut push_divider = |x: &mut i32| {
-            *x += 3;
+            *x += 2;
             self.dividers_x.push(*x);
-            *x += 7;
+            *x += 5;
         };
 
+        // Row 1: Compact control dock
         // Group 1: Navigation (Home & Recents only shown in Mirror Main Screen mode)
-        push_btn(&mut x, BtnId::Back, 28, GLYPH_BACK, None, false, false);
+        push_btn(&mut x, BtnId::Back, 26, GLYPH_BACK, None, false, false);
         if is_mirror_main {
-            push_btn(&mut x, BtnId::Home, 28, GLYPH_HOME, None, false, false);
-            push_btn(&mut x, BtnId::Recents, 28, GLYPH_RECENTS, None, false, false);
+            push_btn(&mut x, BtnId::Home, 26, GLYPH_HOME, None, false, false);
+            push_btn(&mut x, BtnId::Recents, 26, GLYPH_RECENTS, None, false, false);
         }
         push_divider(&mut x);
 
@@ -163,7 +167,7 @@ impl MiniBarData {
         push_btn(
             &mut x,
             BtnId::Rotate,
-            40,
+            36,
             GLYPH_ROTATE,
             Some(if prof.landscape { "L" } else { "P" }),
             prof.landscape,
@@ -176,7 +180,7 @@ impl MiniBarData {
         push_btn(
             &mut x,
             BtnId::Screenshot,
-            28,
+            26,
             if shot_flashing {
                 GLYPH_CHECK
             } else {
@@ -189,7 +193,7 @@ impl MiniBarData {
         push_btn(
             &mut x,
             BtnId::Fullscreen,
-            28,
+            26,
             GLYPH_FULLSCREEN,
             None,
             false,
@@ -201,7 +205,7 @@ impl MiniBarData {
         push_btn(
             &mut x,
             BtnId::Audio,
-            28,
+            26,
             if prof.audio_enabled {
                 GLYPH_VOLUME
             } else {
@@ -212,19 +216,19 @@ impl MiniBarData {
             !prof.audio_enabled,
         );
         self.slider_rect = RECT {
-            left: x + 2,
+            left: x + 1,
             top: y,
-            right: x + 64,
+            right: x + 55,
             bottom: y + h,
         };
-        x += 68;
+        x += 58;
         push_divider(&mut x);
 
         // Group 4: Window utilities
         push_btn(
             &mut x,
             BtnId::Pin,
-            28,
+            26,
             if prof.always_on_top {
                 GLYPH_PIN_FILLED
             } else {
@@ -234,55 +238,77 @@ impl MiniBarData {
             prof.always_on_top,
             false,
         );
-        push_btn(&mut x, BtnId::ScreenOff, 28, GLYPH_MOON, None, false, false);
-
-        // Compact battery + CPU telemetry pills (with native Fluent icons)
-        if let Some(ref s) = self.last_stats {
-            push_divider(&mut x);
-            let bat_w = 88;
-            self.bat_rect = Some(RECT {
-                left: x,
-                top: y + 1,
-                right: x + bat_w,
-                bottom: y + h - 1,
-            });
-            x += bat_w + 4;
-
-            if s.cpu_pct.is_some() || s.cpu_temp_c.is_some() {
-                let cpu_w = 88;
-                self.cpu_rect = Some(RECT {
-                    left: x,
-                    top: y + 1,
-                    right: x + cpu_w,
-                    bottom: y + h - 1,
-                });
-                x += cpu_w + 4;
-            } else {
-                self.cpu_rect = None;
-            }
-        } else {
-            self.bat_rect = None;
-            self.cpu_rect = None;
-        }
+        push_btn(&mut x, BtnId::ScreenOff, 26, GLYPH_MOON, None, false, false);
+        push_divider(&mut x);
 
         push_btn(
             &mut x,
             BtnId::Minimize,
-            26,
+            24,
             GLYPH_CHEVRON_DOWN,
             None,
             false,
             true,
         );
 
-        self.bar_w = x + 7; // symmetrical right padding
+        self.bar_w = x + 6; // symmetrical right padding (~330px in app mode)
+
+        // Row 2: Compact battery + CPU telemetry pills tucked cleanly underneath Row 1
+        if let Some(ref s) = self.last_stats {
+            let y2 = 34;
+            let h2 = 20;
+            let inner_l = 8;
+            let inner_r = self.bar_w - 8;
+            let inner_w = (inner_r - inner_l).max(120);
+            let has_cpu = s.cpu_pct.is_some() || s.cpu_temp_c.is_some();
+
+            if has_cpu {
+                let gap = 6;
+                let half_w = (inner_w - gap) / 2;
+                self.bat_rect = Some(RECT {
+                    left: inner_l,
+                    top: y2,
+                    right: inner_l + half_w,
+                    bottom: y2 + h2,
+                });
+                self.cpu_rect = Some(RECT {
+                    left: inner_l + half_w + gap,
+                    top: y2,
+                    right: inner_r,
+                    bottom: y2 + h2,
+                });
+            } else {
+                self.bat_rect = Some(RECT {
+                    left: inner_l,
+                    top: y2,
+                    right: inner_r,
+                    bottom: y2 + h2,
+                });
+                self.cpu_rect = None;
+            }
+            self.bar_h = BAR_H_DOUBLE;
+        } else {
+            self.bat_rect = None;
+            self.cpu_rect = None;
+            self.bar_h = BAR_H_SINGLE;
+        }
     }
 
     fn current_size(&self) -> (i32, i32) {
         if self.minimized {
             (PILL_W, PILL_H)
         } else {
-            (self.bar_w.max(260), BAR_H)
+            (self.bar_w.max(260), self.bar_h)
+        }
+    }
+
+    fn current_radius(&self) -> i32 {
+        if self.minimized {
+            12
+        } else if self.bar_h > BAR_H_SINGLE {
+            14
+        } else {
+            17
         }
     }
 }
@@ -317,8 +343,10 @@ pub fn spawn_minibar(session: Arc<SessionState>, mgr: Arc<SessionManager>) {
                 hover_idx: None,
                 hover_pill: false,
                 screenshot_flash_until: None,
-                bar_w: 320,
+                bar_w: 330,
+                bar_h: BAR_H_SINGLE,
                 applied_w: 0,
+                applied_h: 0,
                 slider_rect: RECT::default(),
                 bat_rect: None,
                 cpu_rect: None,
@@ -329,7 +357,9 @@ pub fn spawn_minibar(session: Arc<SessionState>, mgr: Arc<SessionManager>) {
             data.rebuild_layout();
 
             let (w, h) = data.current_size();
+            let radius = data.current_radius();
             data.applied_w = w;
+            data.applied_h = h;
             let raw_ptr = Box::into_raw(data);
             let hwnd = CreateWindowExW(
                 WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST,
@@ -354,7 +384,7 @@ pub fn spawn_minibar(session: Arc<SessionState>, mgr: Arc<SessionManager>) {
                 }
             };
 
-            apply_rounded_region(hwnd, w, h, if minimized { 12 } else { 19 });
+            apply_rounded_region(hwnd, w, h, radius);
             let _ = SetTimer(hwnd, TIMER_TRACK, 50, None);
 
             let mut msg = MSG::default();
@@ -548,9 +578,10 @@ unsafe fn tick_track(hwnd: HWND, data: &mut MiniBarData) {
         data.last_stats = current_stats;
         data.rebuild_layout();
         let (w, h) = data.current_size();
-        if w != data.applied_w {
+        if w != data.applied_w || h != data.applied_h {
             data.applied_w = w;
-            apply_rounded_region(hwnd, w, h, if data.minimized { 12 } else { 19 });
+            data.applied_h = h;
+            apply_rounded_region(hwnd, w, h, data.current_radius());
         }
         let _ = InvalidateRect(hwnd, None, false);
     }
@@ -659,7 +690,8 @@ unsafe fn toggle_minimized(hwnd: HWND, data: &mut MiniBarData) {
     data.rebuild_layout();
     let (w, h) = data.current_size();
     data.applied_w = w;
-    apply_rounded_region(hwnd, w, h, if data.minimized { 12 } else { 19 });
+    data.applied_h = h;
+    apply_rounded_region(hwnd, w, h, data.current_radius());
     let _ = InvalidateRect(hwnd, None, false);
 }
 
@@ -700,12 +732,19 @@ unsafe fn handle_btn_click(hwnd: HWND, data: &mut MiniBarData, id: BtnId) {
         }
         BtnId::Screenshot => {
             let app_name = data.session.app.name.clone();
+            let target_raw = data.session.get_hwnd().0 as usize;
+            let is_mirror_main = data.session.is_mirror_main;
             data.screenshot_flash_until =
                 Some(Instant::now() + std::time::Duration::from_millis(1200));
             data.rebuild_layout();
             let _ = InvalidateRect(hwnd, None, false);
             std::thread::spawn(move || {
-                let _ = adb.capture_screenshot(&serial, display_id, &app_name);
+                let target = HWND(target_raw as *mut _);
+                if let Some((w, h, rgba)) = win32_util::capture_window_client_rgba(target) {
+                    let _ = adb.save_screenshot_rgba(w, h, &rgba, &app_name);
+                } else if is_mirror_main {
+                    let _ = adb.capture_screenshot(&serial, -1, &app_name);
+                }
             });
         }
         BtnId::Fullscreen => {
@@ -820,13 +859,13 @@ unsafe fn paint_minibar(hwnd: HWND, data: &MiniBarData) {
     draw_pill(
         hdc,
         full,
-        if data.minimized { 24 } else { 38 },
+        data.current_radius() * 2,
         bg_color,
         border_color,
     );
 
     // Windows 11 Segoe Fluent Icons (auto-falls back to Segoe MDL2 Assets on Win10)
-    let icon_font = create_ui_font("Segoe Fluent Icons", if data.minimized { 11 } else { 14 }, false);
+    let icon_font = create_ui_font("Segoe Fluent Icons", if data.minimized { 11 } else { 13 }, false);
     let text_font = create_ui_font("Segoe UI", 12, true);
     let old_font = SelectObject(hdc, icon_font);
     SetBkMode(hdc, TRANSPARENT);
@@ -852,16 +891,26 @@ unsafe fn paint_minibar(hwnd: HWND, data: &MiniBarData) {
         let mut lbl: Vec<u16> = "Nav".encode_utf16().collect();
         DrawTextW(hdc, &mut lbl, &mut tr, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
     } else {
-        // Subtle vertical group dividers
+        // Subtle vertical group dividers (Row 1 only)
         let div_br = CreateSolidBrush(rgb(46, 44, 66));
         for &dx in &data.dividers_x {
             let dr = RECT {
                 left: dx,
-                top: 11,
+                top: 9,
                 right: dx + 1,
-                bottom: h - 11,
+                bottom: 25,
             };
             FillRect(hdc, &dr, div_br);
+        }
+        // Subtle horizontal hairline between Row 1 and Row 2 telemetry strip
+        if data.bat_rect.is_some() {
+            let hr = RECT {
+                left: 12,
+                top: 32,
+                right: w - 12,
+                bottom: 33,
+            };
+            FillRect(hdc, &hr, div_br);
         }
         let _ = DeleteObject(div_br);
 
@@ -873,9 +922,9 @@ unsafe fn paint_minibar(hwnd: HWND, data: &MiniBarData) {
                 } else {
                     rgb(52, 36, 94)
                 };
-                draw_pill(hdc, b.rect, 14, fill, rgb(124, 92, 214));
+                draw_pill(hdc, b.rect, 12, fill, rgb(124, 92, 214));
             } else if hovered {
-                draw_pill(hdc, b.rect, 14, rgb(36, 34, 52), rgb(58, 54, 84));
+                draw_pill(hdc, b.rect, 12, rgb(36, 34, 52), rgb(58, 54, 84));
             }
 
             let fg = if b.accent {
@@ -893,9 +942,9 @@ unsafe fn paint_minibar(hwnd: HWND, data: &MiniBarData) {
                 // Split glyph + compact P/L label
                 SelectObject(hdc, icon_font);
                 let mut gr = RECT {
-                    left: b.rect.left + 3,
+                    left: b.rect.left + 2,
                     top: b.rect.top,
-                    right: b.rect.left + 23,
+                    right: b.rect.left + 20,
                     bottom: b.rect.bottom,
                 };
                 let mut g: Vec<u16> = b.glyph.encode_utf16().collect();
@@ -903,9 +952,9 @@ unsafe fn paint_minibar(hwnd: HWND, data: &MiniBarData) {
 
                 SelectObject(hdc, text_font);
                 let mut tr = RECT {
-                    left: b.rect.left + 22,
+                    left: b.rect.left + 19,
                     top: b.rect.top,
-                    right: b.rect.right - 3,
+                    right: b.rect.right - 2,
                     bottom: b.rect.bottom,
                 };
                 let mut t: Vec<u16> = badge.encode_utf16().collect();
@@ -946,17 +995,17 @@ unsafe fn paint_minibar(hwnd: HWND, data: &MiniBarData) {
         // Smooth circular thumb with crisp dark ring
         let kx = track.left + fill_w;
         let knob = RECT {
-            left: kx - 6,
-            top: cy - 6,
-            right: kx + 6,
-            bottom: cy + 6,
+            left: kx - 5,
+            top: cy - 5,
+            right: kx + 5,
+            bottom: cy + 5,
         };
-        draw_pill(hdc, knob, 12, rgb(245, 243, 255), rgb(20, 19, 28));
+        draw_pill(hdc, knob, 10, rgb(245, 243, 255), rgb(20, 19, 28));
 
-        let sm_icon_font = create_ui_font("Segoe Fluent Icons", 13, false);
-        let sm_text_font = create_ui_font("Segoe UI", 13, true);
+        let sm_icon_font = create_ui_font("Segoe Fluent Icons", 12, false);
+        let sm_text_font = create_ui_font("Segoe UI", 12, true);
 
-        // Compact battery + temperature status pill with Battery Fluent glyph
+        // Compact battery + temperature status pill (Row 2 left)
         if let (Some(br), Some(ref s)) = (data.bat_rect, &data.last_stats) {
             let (bg_c, bd_c, fg_c) = if s.battery_temp_c >= 44.0 || s.battery_pct <= 15 {
                 (rgb(64, 24, 30), rgb(138, 46, 56), rgb(252, 165, 165))
@@ -965,16 +1014,16 @@ unsafe fn paint_minibar(hwnd: HWND, data: &MiniBarData) {
             } else if s.charging {
                 (rgb(20, 52, 44), rgb(40, 102, 82), rgb(52, 211, 153))
             } else {
-                (rgb(30, 29, 44), rgb(50, 48, 72), rgb(224, 222, 242))
+                (rgb(28, 27, 42), rgb(48, 46, 70), rgb(224, 222, 242))
             };
-            draw_pill(hdc, br, 12, bg_c, bd_c);
+            draw_pill(hdc, br, 10, bg_c, bd_c);
             SetTextColor(hdc, fg_c);
 
             SelectObject(hdc, sm_icon_font);
             let mut ir = RECT {
-                left: br.left + 4,
+                left: br.left + 8,
                 top: br.top,
-                right: br.left + 22,
+                right: br.left + 26,
                 bottom: br.bottom,
             };
             let mut g: Vec<u16> = (if s.charging { GLYPH_BATTERY_CHG } else { GLYPH_BATTERY })
@@ -984,18 +1033,18 @@ unsafe fn paint_minibar(hwnd: HWND, data: &MiniBarData) {
 
             SelectObject(hdc, sm_text_font);
             let mut tr = RECT {
-                left: br.left + 21,
+                left: br.left + 24,
                 top: br.top,
-                right: br.right - 4,
+                right: br.right - 6,
                 bottom: br.bottom,
             };
-            let mut t: Vec<u16> = format!("{}% {:.0}°", s.battery_pct, s.battery_temp_c)
+            let mut t: Vec<u16> = format!("{}% · {:.0}°C", s.battery_pct, s.battery_temp_c)
                 .encode_utf16()
                 .collect();
             DrawTextW(hdc, &mut t, &mut tr, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
         }
 
-        // Compact CPU usage + temperature pill with Processor Fluent glyph
+        // Compact CPU usage + temperature pill (Row 2 right)
         if let (Some(cr), Some(ref s)) = (data.cpu_rect, &data.last_stats) {
             let cpu_t = s.cpu_temp_c.unwrap_or(0.0);
             let (bg_c, bd_c, fg_c) = if cpu_t >= 80.0 {
@@ -1003,16 +1052,16 @@ unsafe fn paint_minibar(hwnd: HWND, data: &MiniBarData) {
             } else if cpu_t >= 70.0 {
                 (rgb(60, 44, 20), rgb(132, 94, 34), rgb(253, 224, 71))
             } else {
-                (rgb(30, 29, 44), rgb(50, 48, 72), rgb(210, 196, 255))
+                (rgb(28, 27, 42), rgb(48, 46, 70), rgb(210, 196, 255))
             };
-            draw_pill(hdc, cr, 12, bg_c, bd_c);
+            draw_pill(hdc, cr, 10, bg_c, bd_c);
             SetTextColor(hdc, fg_c);
 
             SelectObject(hdc, sm_icon_font);
             let mut ir = RECT {
-                left: cr.left + 4,
+                left: cr.left + 8,
                 top: cr.top,
-                right: cr.left + 22,
+                right: cr.left + 26,
                 bottom: cr.bottom,
             };
             let mut g: Vec<u16> = GLYPH_CPU.encode_utf16().collect();
@@ -1020,16 +1069,16 @@ unsafe fn paint_minibar(hwnd: HWND, data: &MiniBarData) {
 
             SelectObject(hdc, sm_text_font);
             let mut tr = RECT {
-                left: cr.left + 21,
+                left: cr.left + 24,
                 top: cr.top,
-                right: cr.right - 4,
+                right: cr.right - 6,
                 bottom: cr.bottom,
             };
             let label = match (s.cpu_pct, s.cpu_temp_c) {
-                (Some(p), Some(t)) => format!("{}% {:.0}°", p, t),
-                (Some(p), None) => format!("{}%", p),
-                (None, Some(t)) => format!("{:.0}°", t),
-                (None, None) => "—".into(),
+                (Some(p), Some(t)) => format!("CPU {}% · {:.0}°C", p, t),
+                (Some(p), None) => format!("CPU {}%", p),
+                (None, Some(t)) => format!("CPU {:.0}°C", t),
+                (None, None) => "CPU —".into(),
             };
             let mut t: Vec<u16> = label.encode_utf16().collect();
             DrawTextW(hdc, &mut t, &mut tr, DT_CENTER | DT_VCENTER | DT_SINGLELINE);

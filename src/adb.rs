@@ -374,6 +374,38 @@ impl AdbService {
         Ok(file_path)
     }
 
+    pub fn save_screenshot_rgba(
+        &self,
+        width: u32,
+        height: u32,
+        rgba: &[u8],
+        app_name: &str,
+    ) -> Result<PathBuf, String> {
+        let user_profile = std::env::var("USERPROFILE").unwrap_or_else(|_| ".".into());
+        let dir = PathBuf::from(user_profile)
+            .join("Pictures")
+            .join("AndroidFloat");
+        let _ = fs::create_dir_all(&dir);
+        let safe_name: String = app_name
+            .chars()
+            .map(|c| if c.is_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
+            .collect();
+        let ts = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let file_path = dir.join(format!("{safe_name}_{ts}.png"));
+
+        if let Some(img) = image::RgbaImage::from_raw(width, height, rgba.to_vec()) {
+            img.save(&file_path).map_err(|e| e.to_string())?;
+        } else {
+            return Err("Buffer screenshot tidak valid.".into());
+        }
+
+        let _ = copy_rgba_to_clipboard(width, height, rgba);
+        Ok(file_path)
+    }
+
     pub fn create_desktop_shortcut(&self, app_name: &str, pkg: &str, ico_path: Option<&Path>) -> Result<PathBuf, String> {
         let user_profile = std::env::var("USERPROFILE").unwrap_or_else(|_| ".".into());
         let desktop = PathBuf::from(user_profile).join("Desktop");

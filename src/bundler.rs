@@ -21,7 +21,7 @@ pub fn ensure_extracted() -> Result<BundledPaths, String> {
         let _ = fs::write(&app_ico, APP_ICO);
     }
 
-    let scrcpy_dir = data_dir.join("scrcpy-5.0.1");
+    let scrcpy_dir = data_dir.join("scrcpy-5.1");
     let scrcpy_exe = scrcpy_dir.join("scrcpy.exe");
     let adb_exe = scrcpy_dir.join("adb.exe");
     let server = scrcpy_dir.join("scrcpy-server");
